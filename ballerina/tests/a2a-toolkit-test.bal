@@ -19,7 +19,6 @@ import ballerina/http;
 import ballerina/jballerina.java;
 import ballerina/lang.runtime;
 import ballerina/test;
-import ballerina/time;
 
 // ---- helpers ---------------------------------------------------------------
 
@@ -570,77 +569,20 @@ function testA2aToolKitDoesNotAskForTheExtendedCardWithoutACredential() returns 
 // ---- review fixes: concurrency, stalled tasks, what the model reads ------------------
 
 @test:Config {groups: ["a2a"]}
-function testA2aSecondCallInTheSameConversationWaitsItsTurn() returns error? {
+function testA2aCallsInTheSameConversationAreNotHeldBack() returns error? {
     A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
     int startedBefore = a2aBriefStartCount();
-    future<string|error> first = start a2aAsk(toolkit, "brief", "turns");
-    // The first call holds the conversation once the agent has received its request.
+    int finishedBefore = a2aBriefFinishCount();
+    future<string|error> first = start a2aAsk(toolkit, "brief", "together");
     a2aWaitForBriefStart(startedBefore);
-    future<string|error> second = start a2aAsk(toolkit, "echo my turn", "turns");
-    // Another conversation is not held up by the one that is waiting.
-    test:assertEquals(check a2aAsk(toolkit, "echo elsewhere", "other"), "elsewhere");
+    future<string|error> second = start a2aAsk(toolkit, "brief", "together");
+    a2aWaitForBriefStart(startedBefore + 1);
+    // Both requests reached the remote agent before either finished: the toolkit does not order them.
+    test:assertEquals(a2aBriefFinishCount(), finishedBefore, "the second call was held back");
     string firstReply = check wait first;
-    test:assertEquals(firstReply, "brief work finished");
-    // Nothing is rejected: the second call ran once the first had returned.
     string secondReply = check wait second;
-    test:assertEquals(secondReply, "my turn");
-}
-
-// Deadlines for the line, from the monotonic clock, whose zero is arbitrary and may be negative.
-isolated function a2aInTheFuture() returns decimal => time:monotonicNow() + 3600d;
-
-isolated function a2aInThePast() returns decimal => time:monotonicNow() - 1d;
-
-isolated function a2aWaitForWaiting(A2aToolKit toolkit, string session, int count) {
-    foreach int _ in 0 ..< 100 {
-        if toolkit.waitingCount(session) >= count {
-            return;
-        }
-        runtime:sleep(0.05);
-    }
-    test:assertFail(string `${count} calls never joined the line for ${session}`);
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aCallsInTheSameConversationTakeTurnsInTheOrderTheyArrived() returns error? {
-    A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
-    // The test holds the conversation, so no call can run until all of them are in the line.
-    test:assertTrue(toolkit.claim("in-line"));
-    int requestsBefore = a2aRequestCount();
-    future<string|error>[] calls = [];
-    int joined = 0;
-    foreach string word in ["one", "two", "three", "four"] {
-        future<string|error> call = start a2aAsk(toolkit, "echo " + word, "in-line");
-        calls.push(call);
-        joined += 1;
-        // The call has taken its place in the line before the next one starts.
-        a2aWaitForWaiting(toolkit, "in-line", joined);
-    }
-    toolkit.release("in-line");
-    foreach future<string|error> call in calls {
-        string|error reply = wait call;
-        test:assertTrue(reply is string, "a call that waited ran");
-    }
-    // The order the requests reached the remote agent, not the order the replies were read.
-    test:assertEquals(a2aRequestsSince(requestsBefore), ["echo one", "echo two", "echo three", "echo four"]);
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aACallThatArrivesWhileOthersWaitJoinsTheLine() {
-    A2aToolKit toolkit = checkpanic new (a2aScriptedAgentUrl);
-    test:assertEquals(toolkit.enter("line"), 0, "a free conversation is taken at once");
-    int first = toolkit.enter("line");
-    test:assertTrue(first > 0, "a busy conversation puts the call in the line");
-    // The holder returns before the waiting call looks again: a call arriving now must not take the turn.
-    toolkit.release("line");
-    int second = toolkit.enter("line");
-    test:assertTrue(second > first, "a call arriving behind a waiting call goes behind it");
-    test:assertEquals(toolkit.waitingCount("line"), 2);
-    test:assertEquals(toolkit.claimInTurn("line", second, a2aInTheFuture()), A2A_TURN_WAIT);
-    test:assertEquals(toolkit.claimInTurn("line", first, a2aInTheFuture()), A2A_TURN_TAKEN);
-    toolkit.release("line");
-    test:assertEquals(toolkit.claimInTurn("line", second, a2aInTheFuture()), A2A_TURN_TAKEN);
-    toolkit.release("line");
+    test:assertEquals(firstReply, "brief work finished");
+    test:assertEquals(secondReply, "brief work finished");
 }
 
 @test:Config {groups: ["a2a"]}
@@ -665,82 +607,6 @@ function testA2aRejectsACardWhoseEveryAlternativeNeedsSeveralSchemes() {
     if toolkit is Error {
         test:assertTrue(toolkit.message().includes("requires 2 security schemes together"), toolkit.message());
     }
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aCallIsNotLetThroughAfterItsTimeIsUp() {
-    A2aToolKit toolkit = checkpanic new (a2aScriptedAgentUrl);
-    test:assertTrue(toolkit.claim("late"));
-    int ticket = toolkit.enter("late");
-    // The holder returns, so the call could take the conversation, but its time ran out first.
-    toolkit.release("late");
-    test:assertEquals(toolkit.claimInTurn("late", ticket, a2aInThePast()), A2A_TURN_EXPIRED);
-    test:assertEquals(toolkit.waitingCount("late"), 0, "a call that gave up leaves the line");
-    test:assertTrue(toolkit.claim("late"), "and the conversation is free for the next call");
-    toolkit.release("late");
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aCallStopsWaitingForItsTurnAfterTheTimeout() returns error? {
-    A2aToolKit toolkit = check new (a2aScriptedAgentUrl, clientConfig = {timeout: 0.3});
-    // A call that does not return holds the conversation.
-    test:assertTrue(toolkit.claim("held"));
-    string|error refused = a2aAsk(toolkit, "echo never", "held");
-    if refused is string {
-        test:assertFail("the conversation was held, so the call must not run: " + refused);
-    }
-    test:assertTrue(refused.message().includes("has been running in this conversation for 0.3 seconds"),
-            refused.message());
-    // The call that gave up does not hold a place in the line: the next one gets the turn the holder frees.
-    toolkit.release("held");
-    test:assertEquals(check a2aAsk(toolkit, "echo my turn", "held"), "my turn");
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aConversationWaitedForIsNotForgottenForNewerOnes() returns error? {
-    A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
-    test:assertEquals(check a2aAsk(toolkit, "echo warm", "queued"), "warm");
-    string? contextId = toolkit.conversationOf("queued")?.contextId;
-    test:assertTrue(contextId is string);
-    // A call waits for the conversation while nothing is using it: the holder has returned and the waiting call has
-    // not looked again yet. Only the waiting call protects the conversation now.
-    test:assertTrue(toolkit.claim("queued"));
-    int ticket = toolkit.enter("queued");
-    test:assertTrue(ticket > 0);
-    toolkit.release("queued");
-    foreach int i in 0 ..< A2A_MAX_CONVERSATIONS + 5 {
-        toolkit.store(string `newer-${i}`, {contextId: string `context-${i}`});
-    }
-    // A call that ends makes the toolkit forget what is over the limit.
-    test:assertTrue(toolkit.claim("other"));
-    toolkit.release("other");
-    test:assertEquals(toolkit.conversationOf("queued")?.contextId, contextId, "a call is waiting for it");
-    test:assertEquals(toolkit.claimInTurn("queued", ticket, a2aInTheFuture()), A2A_TURN_TAKEN);
-    toolkit.release("queued");
-    test:assertEquals(toolkit.conversationOf("queued")?.contextId, contextId, "the waiting call kept its conversation");
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aCacheIsTrimmedWhenACallGivesUpWaiting() returns error? {
-    A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
-    test:assertEquals(check a2aAsk(toolkit, "echo warm", "oldest"), "warm");
-    test:assertTrue(toolkit.claim("oldest"));
-    int ticket = toolkit.enter("oldest");
-    toolkit.release("oldest");
-    // Every other conversation is in use, so the toolkit holds one more than its limit, and the only one that could
-    // be forgotten is the one a call is waiting for.
-    foreach int i in 0 ..< A2A_MAX_CONVERSATIONS {
-        string session = string `in-use-${i}`;
-        test:assertTrue(toolkit.claim(session));
-        toolkit.store(session, {contextId: string `context-${i}`});
-    }
-    toolkit.forgetExcessConversations();
-    test:assertTrue(toolkit.conversationOf("oldest")?.contextId is string, "a call is waiting for it");
-    // The call gives up. Nothing else will trim the cache, since no call that holds a conversation ends here, so the
-    // call that gave up does it.
-    test:assertEquals(toolkit.claimInTurn("oldest", ticket, a2aInThePast()), A2A_TURN_EXPIRED);
-    toolkit.forgetExcessConversations();
-    test:assertEquals(toolkit.conversationOf("oldest"), {}, "forgotten once nothing waits for it");
 }
 
 @test:Config {groups: ["a2a"]}
@@ -853,7 +719,7 @@ function testA2aAskDoesNotShowTheOldQuestionAgainWhenTheAnswerHasNotTakenEffect(
 }
 
 @test:Config {groups: ["a2a"]}
-function testA2aConversationInUseIsNotForgottenForNewerOnes() returns error? {
+function testA2aConversationForgottenWhileItsCallRunsIsKeptWhenTheCallReturns() returns error? {
     A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
     test:assertEquals(check a2aAsk(toolkit, "echo warm", "in-use"), "warm");
     string? contextId = toolkit.conversationOf("in-use")?.contextId;
@@ -862,13 +728,15 @@ function testA2aConversationInUseIsNotForgottenForNewerOnes() returns error? {
     int startedBefore = a2aBriefStartCount();
     future<string|error> first = start a2aAsk(toolkit, "brief", "in-use");
     a2aWaitForBriefStart(startedBefore);
-    // More conversations than the toolkit keeps arrive while that call is running.
+    // More conversations than the toolkit keeps arrive while that call is running, so its conversation is forgotten.
     foreach int i in 0 ..< A2A_MAX_CONVERSATIONS + 5 {
         toolkit.store(string `newer-${i}`, {contextId: string `context-${i}`});
     }
-    test:assertEquals(toolkit.conversationOf("in-use")?.contextId, contextId, "a call is still using it");
+    test:assertEquals(toolkit.conversationOf("in-use"), {});
     string firstReply = check wait first;
     test:assertEquals(firstReply, "brief work finished");
+    // The reply names its context, so the conversation is remembered again.
+    test:assertEquals(toolkit.conversationOf("in-use")?.contextId, contextId);
 }
 
 @test:Config {groups: ["a2a"]}

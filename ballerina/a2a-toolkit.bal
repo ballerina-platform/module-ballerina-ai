@@ -18,9 +18,7 @@ import ballerina/a2a;
 import ballerina/crypto;
 import ballerina/http;
 import ballerina/lang.regexp;
-import ballerina/lang.runtime;
 import ballerina/log;
-import ballerina/time;
 import ballerina/uuid;
 
 // The tool is named `ask<Name>`. A name part of up to 60 characters keeps the tool name within the 64 characters that
@@ -47,15 +45,6 @@ const int A2A_MAX_STALLED_REPLIES = 3;
 // The tool description lists at most this many skills, in at most this many characters.
 const int A2A_MAX_SKILLS = 50;
 const int A2A_MAX_SKILLS_TEXT_LENGTH = 16384;
-
-// How often a call waiting for its turn in a conversation looks again.
-const decimal A2A_QUEUE_POLL_SECONDS = 0.05;
-
-// What a call waiting in the line finds when it looks.
-const string A2A_TURN_TAKEN = "taken";
-const string A2A_TURN_WAIT = "wait";
-const string A2A_TURN_EXPIRED = "expired";
-type A2aTurn A2A_TURN_TAKEN|A2A_TURN_WAIT|A2A_TURN_EXPIRED;
 
 // How many conversations one toolkit remembers. Past this, the conversation used least recently is forgotten, and
 // its next request starts a new conversation with the remote agent.
@@ -118,13 +107,6 @@ public isolated class A2aToolKit {
     // Whether the card says the agent can stream. When it cannot, a call is one blocking request.
     private final boolean streams;
     private final map<A2aConversation & readonly> conversations = {};
-    // Sessions with a call in flight. One call at a time per conversation; the others wait for their turn.
-    private final map<boolean> busy = {};
-    // Calls waiting for their turn in a conversation, by session, in the order they arrived.
-    private final map<int[]> waiting = {};
-    private int lastTicket = 0;
-    // How long a call waits for its turn: the time a call may be silent.
-    private final decimal turnWait;
     private boolean warnedSharedSession = false;
     // Session ids, least recently used first, to forget the oldest conversation once there are too many.
     private final string[] sessionOrder = [];
@@ -179,7 +161,6 @@ public isolated class A2aToolKit {
         string? schemeName = check schemeFor(card, displayName, secret);
         self.agentUrl = check requireHttpJson(card, displayName);
         self.streams = card.capabilities.streaming == true;
-        self.turnWait = clientConfig.timeout;
 
         a2a:RestClient|error agentClient = connect(card, schemeName, secret, clientConfig, headers);
         if agentClient is error {
@@ -239,22 +220,8 @@ public isolated class A2aToolKit {
         if session == DEFAULT_SESSION_ID {
             self.warnSharedSession();
         }
-        // An agent runs parallel tool calls by default, so two calls can arrive for one conversation at once. They
-        // would both read where it stands and both overwrite it, and the remote agent may keep the conversation's
-        // memory in a way that two requests at once corrupt. A call takes its turn instead, in the order the calls
-        // arrived. Calls in other conversations are not held up.
-        if !self.takeTurn(session) {
-            return error Error(string `another request to this agent has been running in this conversation for `
-                + string `${self.turnWait} seconds; call ${self.toolName} with this request again once that one `
-                + string `has returned`);
-        }
-        // Trapped so that a panic cannot leave the conversation held, which would stall every call waiting behind it.
-        string|error reply = trap self.askInSession(session, request);
-        self.release(session);
-        return reply;
-    }
-
-    private isolated function askInSession(string session, string request) returns string|error {
+        // Calls in one conversation are not ordered: two that arrive at once both go to the remote agent, which
+        // handles concurrent requests in a context as it sees fit.
         A2aConversation conversation = self.conversationOf(session);
 
         // A task left running by an earlier call is finished first. Sending the new request now would start a
@@ -416,140 +383,6 @@ public isolated class A2aToolKit {
         log:printWarn("Stopped waiting for a remote task that showed no progress", tool = self.toolName,
                 taskId = task.id, cancelled = confirmed);
         return confirmed;
-    }
-
-    // Waits for this call's turn in the conversation, for at most `turnWait`. Returns false when the turn did not come
-    // in time. The call that has waited longest goes first, and a call that arrives while others wait joins the line.
-    isolated function takeTurn(string session) returns boolean {
-        // A monotonic clock, so a change of the system clock cannot stretch or shorten the wait.
-        decimal deadline = time:monotonicNow() + self.turnWait;
-        int ticket = self.enter(session);
-        if ticket == 0 {
-            return true;
-        }
-        while true {
-            A2aTurn turn = self.claimInTurn(session, ticket, deadline);
-            if turn == A2A_TURN_TAKEN {
-                return true;
-            }
-            if turn == A2A_TURN_EXPIRED {
-                // The call that held the conversation may have returned while this one was still in the line, and
-                // left the cache over its limit because this call's conversation was waited for.
-                self.forgetExcessConversations();
-                return false;
-            }
-            runtime:sleep(A2A_QUEUE_POLL_SECONDS);
-        }
-    }
-
-    // Takes the conversation when no call is using it and no call is waiting for it, and otherwise joins the line.
-    // One decision under one lock, so a call cannot take the conversation ahead of one that arrived before it.
-    // Returns 0 when the call has the conversation, and its place in the line when it has to wait.
-    // Module-visible, not private, so the tests can hold a conversation.
-    isolated function enter(string session) returns int {
-        lock {
-            if !self.busy.hasKey(session) && !self.waiting.hasKey(session) {
-                self.occupy(session);
-                return 0;
-            }
-            self.lastTicket += 1;
-            int ticket = self.lastTicket;
-            int[] line = self.waiting[session] ?: [];
-            line.push(ticket);
-            self.waiting[session] = line;
-            return ticket;
-        }
-    }
-
-    // The call at the front of the line takes the conversation once the call using it has returned, unless its time
-    // is up. The time is checked in the same step as the claim, so a call is never started after it ran out of time.
-    // Module-visible, not private, so the tests can drive the line.
-    isolated function claimInTurn(string session, int ticket, decimal deadline) returns A2aTurn {
-        lock {
-            int[] line = self.waiting[session] ?: [];
-            if time:monotonicNow() >= deadline {
-                int? at = line.indexOf(ticket);
-                if at is int {
-                    _ = line.remove(at);
-                }
-                if line.length() == 0 {
-                    _ = self.waiting.removeIfHasKey(session);
-                }
-                return A2A_TURN_EXPIRED;
-            }
-            if self.busy.hasKey(session) || line.length() == 0 || line[0] != ticket {
-                return A2A_TURN_WAIT;
-            }
-            _ = line.shift();
-            if line.length() == 0 {
-                _ = self.waiting.remove(session);
-            }
-            self.occupy(session);
-            return A2A_TURN_TAKEN;
-        }
-    }
-
-    // How many calls wait for their turn in the conversation. Module-visible for the tests.
-    isolated function waitingCount(string session) returns int {
-        lock {
-            return (self.waiting[session] ?: []).length();
-        }
-    }
-
-    // Takes the conversation if no call is using it and no call is waiting for it. Module-visible, not private, so
-    // the tests can hold a conversation busy.
-    isolated function claim(string session) returns boolean {
-        lock {
-            if self.busy.hasKey(session) || self.waiting.hasKey(session) {
-                return false;
-            }
-            self.occupy(session);
-            return true;
-        }
-    }
-
-    private isolated function occupy(string session) {
-        lock {
-            self.busy[session] = true;
-            // A conversation in use is the most recently used, so it is not the next one forgotten.
-            int? at = self.sessionOrder.indexOf(session);
-            if at is int {
-                _ = self.sessionOrder.remove(at);
-                self.sessionOrder.push(session);
-            }
-        }
-    }
-
-    isolated function release(string session) {
-        lock {
-            _ = self.busy.removeIfHasKey(session);
-        }
-        self.forgetExcessConversations();
-    }
-
-    // While every conversation was in use, a new one could not push another out. Once a call has ended or given up
-    // waiting, the ones over the limit that no call uses are forgotten, least recently used first.
-    // Module-visible, not private, so the tests can run it.
-    isolated function forgetExcessConversations() {
-        lock {
-            while self.sessionOrder.length() > A2A_MAX_CONVERSATIONS && self.forgetLeastRecentIdle() {
-            }
-        }
-    }
-
-    // Forgets the least recently used conversation that no call is using. Returns false when there is none.
-    private isolated function forgetLeastRecentIdle() returns boolean {
-        lock {
-            foreach int i in 0 ..< self.sessionOrder.length() {
-                string candidate = self.sessionOrder[i];
-                if !self.busy.hasKey(candidate) && !self.waiting.hasKey(candidate) {
-                    _ = self.sessionOrder.remove(i);
-                    _ = self.conversations.removeIfHasKey(candidate);
-                    return true;
-                }
-            }
-            return false;
-        }
     }
 
     // Runs without a session id share one conversation with the remote agent, whoever started them.
@@ -721,9 +554,7 @@ public isolated class A2aToolKit {
             if at is int {
                 _ = self.sessionOrder.remove(at);
             } else if self.sessionOrder.length() >= A2A_MAX_CONVERSATIONS {
-                // The least recently used conversation that no call is using; one a call depends on stays, and the
-                // excess is forgotten when a call releases its conversation.
-                _ = self.forgetLeastRecentIdle();
+                _ = self.conversations.removeIfHasKey(self.sessionOrder.shift());
             }
             self.sessionOrder.push(session);
             self.conversations[session] = entry;

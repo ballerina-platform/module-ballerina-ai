@@ -187,23 +187,3 @@ function testA2aReadReturnsANewQuestionWhoseStatusEqualsTheOldOne() returns erro
     }
     test:assertFalse(stale.settled, "the old question is not settled");
 }
-
-@test:Config {groups: ["a2a"]}
-function testA2aConversationLimitIsRestoredOnceBusyCallsEnd() returns error? {
-    A2aToolKit toolkit = check new (a2aCard("Crowded"));
-    foreach int i in 0 ..< A2A_MAX_CONVERSATIONS {
-        string session = string `busy-${i}`;
-        toolkit.store(session, {contextId: string `context-${i}`});
-        test:assertTrue(toolkit.claim(session));
-    }
-    // Every conversation is in use, so none can be forgotten to make room.
-    toolkit.store("extra", {contextId: "extra-context"});
-    test:assertEquals(toolkit.conversationOf("busy-0")?.contextId, "context-0", "in use, so kept");
-    foreach int i in 0 ..< A2A_MAX_CONVERSATIONS {
-        toolkit.release(string `busy-${i}`);
-    }
-    // The excess is gone once the calls have ended: the least recently used one, and only that one.
-    test:assertEquals(toolkit.conversationOf("busy-0"), {}, "the oldest idle conversation is forgotten");
-    test:assertEquals(toolkit.conversationOf("busy-1")?.contextId, "context-1");
-    test:assertEquals(toolkit.conversationOf("extra")?.contextId, "extra-context");
-}

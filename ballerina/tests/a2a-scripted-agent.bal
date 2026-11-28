@@ -108,6 +108,7 @@ isolated class A2aScriptedAgentExecutor {
             a2aNoteBriefStarted();
             check updater.working();
             runtime:sleep(1);
+            a2aNoteBriefFinished();
             check updater.addArtifact([{text: "brief work finished"}]);
             check updater.complete();
             return;
@@ -161,6 +162,21 @@ isolated function a2aNoteBriefStarted() {
 isolated function a2aBriefStartCount() returns int {
     lock {
         return a2aBriefStarts;
+    }
+}
+
+// How many "brief" requests the handler finished, so a test can tell whether two of them ran at the same time.
+isolated int a2aBriefFinishes = 0;
+
+isolated function a2aNoteBriefFinished() {
+    lock {
+        a2aBriefFinishes += 1;
+    }
+}
+
+isolated function a2aBriefFinishCount() returns int {
+    lock {
+        return a2aBriefFinishes;
     }
 }
 
