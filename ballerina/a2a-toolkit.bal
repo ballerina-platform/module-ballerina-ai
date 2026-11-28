@@ -98,7 +98,7 @@ type A2aOutcome record {|
 public isolated class A2aToolKit {
     *A2aBaseToolKit;
 
-    private final a2a:RestClient agentClient;
+    private final a2a:Client agentClient;
     private final ToolConfig[] & readonly tools;
     private final string toolName;
     // Where the card says calls go. Named in transport failures: behind a gateway, a card that still lists the
@@ -135,9 +135,9 @@ public isolated class A2aToolKit {
     #             asks for
     # + requiresApproval - Whether a call to the tool needs human approval first. A function gets the proposed
     #                      `request` and decides per call
-    # + return - An `ai:Error` if the Agent Card cannot be read, if the remote agent offers no HTTP+JSON interface, if
-    #            the card requires several security schemes together, if `secret` is given and the card declares no
-    #            security scheme
+    # + return - An `ai:Error` if the Agent Card cannot be read, if the remote agent offers neither a JSON-RPC nor an
+    #            HTTP+JSON interface, if the card requires several security schemes together, if `secret` is given
+    #            and the card declares no security scheme
     public isolated function init(a2a:AgentCard|string agent, string? name = (), string? secret = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false) returns Error? {
@@ -159,14 +159,14 @@ public isolated class A2aToolKit {
 
         string displayName = singleLine(name ?: card.name, A2A_MAX_NAME_PART_LENGTH * 2);
         string? schemeName = check schemeFor(card, displayName, secret);
-        self.agentUrl = check requireHttpJson(card, displayName);
         self.streams = card.capabilities.streaming == true;
 
-        a2a:RestClient|error agentClient = connect(card, schemeName, secret, clientConfig, headers);
+        a2a:Client|error agentClient = connect(card, schemeName, secret, clientConfig, headers);
         if agentClient is error {
             return error Error(string `could not connect to agent "${displayName}" (${agentClient.message()})`);
         }
         self.agentClient = agentClient;
+        self.agentUrl = urlOfBinding(card, agentClient.getBinding());
         warnIfCredentialsAreNotEncrypted(agent, self.agentUrl, secret, clientConfig, headers, displayName);
 
         // The extended card is only served to a caller the agent can authenticate, so it is only worth asking for
@@ -605,25 +605,22 @@ isolated function schemeFor(a2a:AgentCard card, string displayName, string? secr
     return schemeName;
 }
 
-// Only the HTTP+JSON binding is supported. Saying so when the toolkit is created is clearer than a failure on the
-// first call. Returns the URL the card gives for that binding, which is where every call goes.
-isolated function requireHttpJson(a2a:AgentCard card, string displayName) returns string|Error {
-    string[] offered = [];
+// The URL the card gives for the binding the client chose, which is where every call goes. The client skips an
+// interface that declares another protocol version, so this does too.
+isolated function urlOfBinding(a2a:AgentCard card, a2a:ClientBinding binding) returns string {
     foreach a2a:AgentInterface iface in card.supportedInterfaces {
-        if iface.protocolBinding == "HTTP+JSON" {
+        if iface.protocolBinding == binding && iface?.protocolVersion is "1.0"|() {
             return iface.url;
         }
-        offered.push(iface.protocolBinding);
     }
-    return error Error(string `agent "${displayName}" offers no HTTP+JSON interface (it offers: `
-        + string `${offered.length() == 0 ? "none" : string:'join(", ", ...offered)}), and that is the only `
-        + string `A2A binding this toolkit can call`);
+    // Unreachable: the client was built from this card for this binding.
+    return card.supportedInterfaces[0].url;
 }
 
 // Builds the client from the card already in hand, so the card is not fetched again and a caller-supplied,
 // signature-verified card stays the card in use.
 isolated function connect(a2a:AgentCard card, string? schemeName, string? secret,
-        http:ClientConfiguration clientConfig, map<string> headers) returns a2a:RestClient|error {
+        http:ClientConfiguration clientConfig, map<string> headers) returns a2a:Client|error {
     if schemeName is string && secret is string {
         a2a:InMemoryCredentialStore store = new ({[schemeName]: secret});
         return new (card, clientConfig = clientConfig, headers = headers, credentials = store);

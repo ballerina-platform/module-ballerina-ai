@@ -991,10 +991,12 @@ public isolated class A2aToolKit {
    first requirement is used. If it names exactly one scheme, `secret` is filed under that scheme. If it names more
    than one scheme, initialization fails, because a single `secret` cannot satisfy several schemes. If `secret` is
    given and the card declares no scheme, initialization fails.
-3. The card MUST list an interface whose `protocolBinding` is `HTTP+JSON`. No other binding is supported.
-4. The toolkit creates an `a2a:RestClient` from the card, with `clientConfig` and `headers`. Every call goes to the
-   URL of the card's `HTTP+JSON` interface. A card passed as an `a2a:AgentCard` is the card in use, so a caller can
-   verify the card's signature before passing it.
+3. The card MUST list an interface whose `protocolBinding` is `JSONRPC` or `HTTP+JSON`, for protocol version 1.0.
+   No other binding is supported.
+4. The toolkit creates an `a2a:Client` from the card, with `clientConfig` and `headers`. The client takes the first
+   interface the card lists that it can speak, as the specification orders interfaces by the agent's preference, and
+   every call goes to that interface's URL over its binding. The tool behaves the same over either binding. A card
+   passed as an `a2a:AgentCard` is the card in use, so a caller can verify the card's signature before passing it.
 5. When the card sets `capabilities.extendedAgentCard` and `secret` is given, the toolkit reads the extended Agent Card
    and describes the tool from it. If the extended card cannot be read, a warning is logged and the public card is
    used.
@@ -1121,7 +1123,7 @@ The first such call logs a warning.
 | Condition                                                                         | Reported as                                                          |
 |-----------------------------------------------------------------------------------|----------------------------------------------------------------------|
 | The card cannot be fetched or parsed                                              | `ai:Error` from `init`, with the cause                               |
-| The card offers no `HTTP+JSON` interface                                          | `ai:Error` from `init`, listing the bindings the card offers         |
+| The card offers neither a `JSONRPC` nor an `HTTP+JSON` interface                  | `ai:Error` from `init`, listing the bindings the card offers         |
 | The card requires several security schemes together                               | `ai:Error` from `init`                                               |
 | `secret` is given and the card declares no security scheme                        | `ai:Error` from `init`                                               |
 | The client cannot be created from the card                                        | `ai:Error` from `init`, with the cause                               |
@@ -1145,7 +1147,7 @@ instead; both are sent with every request, the card fetch included:
 | Basic authentication or a self-signed JWT              | The matching `http:ClientConfiguration.auth` configuration                                        |
 | A client certificate (mutual TLS)                      | `clientConfig = {secureSocket: {key: {certFile, keyFile}}}`                                       |
 
-The gateway MUST serve a card whose `HTTP+JSON` interface URL is the gateway's own address for the agent; a card
+The gateway MUST serve a card whose interface URL is the gateway's own address for the agent; a card
 that lists the agent's internal address cannot be called from outside. A gateway that cuts long responses ends the
 stream before the task settles; the result is then `[WORKING]`, and the next call picks the task up (4.3.4.5).
 

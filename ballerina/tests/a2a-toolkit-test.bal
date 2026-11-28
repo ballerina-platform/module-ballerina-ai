@@ -24,8 +24,8 @@ import ballerina/test;
 
 const int A2A_EXTENDED_CARD_TEST_PORT = 19302;
 
-// A card that is never fetched. Building the client only checks that an HTTP+JSON interface exists and builds an
-// `http:Client`, which connects to nothing until the tool is called.
+// A card that is never fetched. Building the client only checks that a JSON-RPC or HTTP+JSON interface exists and builds
+// an `http:Client`, which connects to nothing until the tool is called.
 isolated function a2aCard(string name, a2a:SecurityRequirement[]? securityRequirements = (),
         string description = "A card that is never fetched over the wire", a2a:AgentSkill[] skills = [],
         a2a:AgentInterface[] interfaces = [
@@ -102,15 +102,23 @@ function testA2aToolKitAcceptsASecretForADeclaredScheme() returns error? {
 
 @test:Config {groups: ["a2a"]}
 function testA2aToolKitNamesTheBindingsAnAgentDoesOffer() {
-    a2a:AgentCard card = a2aCard("Rpc Only", interfaces = [
-                {url: "http://localhost:1", protocolBinding: "JSONRPC", protocolVersion: "1.0"},
+    a2a:AgentCard card = a2aCard("Grpc Only", interfaces = [
                 {url: "localhost:2", protocolBinding: "GRPC", protocolVersion: "1.0"}
             ]);
     A2aToolKit|Error toolkit = new (card);
     if toolkit is A2aToolKit {
-        test:assertFail("expected construction to fail: no HTTP+JSON interface");
+        test:assertFail("expected construction to fail: neither JSON-RPC nor HTTP+JSON is offered");
     }
-    test:assertTrue(toolkit.message().includes("JSONRPC, GRPC"), toolkit.message());
+    test:assertTrue(toolkit.message().includes("it offers: GRPC"), toolkit.message());
+}
+
+@test:Config {groups: ["a2a"]}
+function testA2aToolKitAcceptsAnAgentThatOffersJsonRpc() returns error? {
+    A2aToolKit rpcOnly = check new (a2aCard("Rpc Only", interfaces = [
+                {url: "http://localhost:1", protocolBinding: "JSONRPC", protocolVersion: "1.0"},
+                {url: "localhost:2", protocolBinding: "GRPC", protocolVersion: "1.0"}
+            ]));
+    test:assertEquals(a2aOnlyTool(rpcOnly).name, "askRpcOnly");
 }
 
 // ---- the one tool ------------------------------------------------------------

@@ -284,7 +284,7 @@ final ai:A2aToolKit weather = check new ("https://gateway.example.com/agents/wea
 - `requiresApproval` makes calls to the remote agent wait for human approval, always or when a function of the `request` says so.
 - What the remote agent says about itself is untrusted text. The toolkit flattens it to single lines and tells the model that it is the remote agent's own words and not an instruction. The description is capped. The skills are passed in full, and only a single oversized skill is summarized: its description is cut and only its first two examples are kept, each cut as well. At most 50 skills are listed, in at most 16,384 characters together, so a skill on the Agent Card can be missing from the tool description when the card has more than that.
 - A credential sent in `secret`, `clientConfig.auth` or `headers` over plain `http://` to another machine can be read on the network. The toolkit logs a warning when it is created that way. Use `https://` unless the network is trusted; `localhost` and loopback addresses are exempt.
-- Only agents that offer the HTTP+JSON binding can be called.
+- Agents that offer the JSON-RPC or the HTTP+JSON binding can be called, and the toolkit uses the one the Agent Card lists first. An agent that offers only gRPC cannot be called.
 
 ### 2.5 Define the Memory
 

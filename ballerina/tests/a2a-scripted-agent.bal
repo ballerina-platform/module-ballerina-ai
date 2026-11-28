@@ -16,7 +16,7 @@
 
 // A real `a2a:RestListener` running a scripted agent, driven only by the
 // message text -- so every generated tool is exercised against a real A2A
-// wire exchange (this toolkit's own `a2a:RestClient` talking to a real
+// wire exchange (this toolkit's own `a2a:Client` talking to a real
 // `a2a:RestListener`), not a hand-mocked client.
 //
 // Triggers, matched on the message's joined text:
