@@ -26,6 +26,7 @@
 //   "draft"        -> an artifact, then INPUT_REQUIRED asking "which format?"
 //   "slow"         -> WORKING, and never settles
 //   "brief"        -> WORKING for a second, then completes with an artifact
+//   "hold"         -> WORKING until a test releases it (at most ten seconds), then completes
 //   "boom"         -> returns an a2a:Error (FAILED)
 //   anything else  -> a direct a2a:Message reply, not a task at all
 
@@ -113,6 +114,19 @@ isolated class A2aScriptedAgentExecutor {
             check updater.complete();
             return;
         }
+        if text == "hold" {
+            a2aNoteHoldStarted();
+            check updater.working();
+            foreach int _ in 0 ..< 200 {
+                if a2aHoldReleased() {
+                    break;
+                }
+                runtime:sleep(0.05);
+            }
+            check updater.addArtifact([{text: "held work finished"}]);
+            check updater.complete();
+            return;
+        }
         if text == "boom" {
             string msg = "scripted agent failure";
             check updater.failed({messageId: "scripted-boom", role: a2a:ROLE_AGENT, parts: [{text: msg}]});
@@ -177,6 +191,40 @@ isolated function a2aNoteBriefFinished() {
 isolated function a2aBriefFinishCount() returns int {
     lock {
         return a2aBriefFinishes;
+    }
+}
+
+// Holds "hold" requests until a test releases them, so a test can act while a call is certainly in flight.
+isolated int a2aHoldStarts = 0;
+isolated boolean a2aHoldOpen = false;
+
+isolated function a2aNoteHoldStarted() {
+    lock {
+        a2aHoldStarts += 1;
+    }
+}
+
+isolated function a2aHoldStartCount() returns int {
+    lock {
+        return a2aHoldStarts;
+    }
+}
+
+isolated function a2aHoldReleased() returns boolean {
+    lock {
+        return a2aHoldOpen;
+    }
+}
+
+isolated function a2aReleaseHold() {
+    lock {
+        a2aHoldOpen = true;
+    }
+}
+
+isolated function a2aCloseHold() {
+    lock {
+        a2aHoldOpen = false;
     }
 }
 

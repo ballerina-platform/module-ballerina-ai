@@ -556,6 +556,20 @@ function testA2aToolDescribesTheExtendedCardWhenItCanBeRead() returns error? {
 }
 
 @test:Config {groups: ["a2a"]}
+function testA2aSendsTheSecretWhenTheCardAlsoAllowsAnonymousCalls() returns error? {
+    // The first alternative needs no credential. Given a secret, the toolkit still sends it under the scheme it chose:
+    // the endpoint answers 401 without "Bearer shh", so the gated skill shows that the header arrived.
+    a2a:AgentCard card = a2aCard("Extended Agent", [{}, {"bearer": []}], extendedAgentCard = true, interfaces = [
+                {url: string `http://localhost:${A2A_EXTENDED_CARD_TEST_PORT}`, protocolBinding: "HTTP+JSON", protocolVersion: "1.0"}
+            ], skills = [{id: "public", name: "Public", description: "Open to everyone", tags: []}]);
+    a2a:HttpAuthSecurityScheme bearer = {scheme: "Bearer"};
+    card.securitySchemes = {"bearer": bearer};
+    A2aToolKit toolkit = check new (card, secret = "shh");
+    test:assertTrue(a2aOnlyTool(toolkit).description.includes("Admin (id admin)"),
+            "the secret was sent although the card also allows anonymous calls");
+}
+
+@test:Config {groups: ["a2a"]}
 function testA2aToolKeepsThePublicCardWhenTheExtendedOneCannotBeRead() returns error? {
     // The card claims an extended card, but nothing serves one at this address.
     a2a:AgentCard card = a2aCard("Claims Extended", [{"bearer": []}], extendedAgentCard = true,
@@ -726,23 +740,32 @@ function testA2aAskDoesNotShowTheOldQuestionAgainWhenTheAnswerHasNotTakenEffect(
             "the question stays the baseline until the task moves on");
 }
 
-@test:Config {groups: ["a2a"]}
+@test:Config {groups: ["a2a"], after: a2aReleaseHold}
 function testA2aConversationForgottenWhileItsCallRunsIsKeptWhenTheCallReturns() returns error? {
     A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
     test:assertEquals(check a2aAsk(toolkit, "echo warm", "in-use"), "warm");
     string? contextId = toolkit.conversationOf("in-use")?.contextId;
     test:assertTrue(contextId is string);
 
-    int startedBefore = a2aBriefStartCount();
-    future<string|error> first = start a2aAsk(toolkit, "brief", "in-use");
-    a2aWaitForBriefStart(startedBefore);
+    // The remote agent holds the request until the test releases it, so the call is in flight throughout.
+    a2aCloseHold();
+    int startedBefore = a2aHoldStartCount();
+    future<string|error> first = start a2aAsk(toolkit, "hold", "in-use");
+    foreach int _ in 0 ..< 100 {
+        if a2aHoldStartCount() > startedBefore {
+            break;
+        }
+        runtime:sleep(0.05);
+    }
+    test:assertTrue(a2aHoldStartCount() > startedBefore, "the request reached the agent");
     // More conversations than the toolkit keeps arrive while that call is running, so its conversation is forgotten.
     foreach int i in 0 ..< A2A_MAX_CONVERSATIONS + 5 {
         toolkit.store(string `newer-${i}`, {contextId: string `context-${i}`});
     }
     test:assertEquals(toolkit.conversationOf("in-use"), {});
+    a2aReleaseHold();
     string firstReply = check wait first;
-    test:assertEquals(firstReply, "brief work finished");
+    test:assertEquals(firstReply, "held work finished");
     // The reply names its context, so the conversation is remembered again.
     test:assertEquals(toolkit.conversationOf("in-use")?.contextId, contextId);
 }

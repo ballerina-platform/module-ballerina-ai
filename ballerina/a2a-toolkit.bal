@@ -517,6 +517,12 @@ public isolated class A2aToolKit {
     // Module-visible, not private, so the tests can read and set where a conversation stands.
     isolated function conversationOf(string session) returns A2aConversation {
         lock {
+            // A conversation that is read is the most recently used, even if the call fails before storing it.
+            int? at = self.sessionOrder.indexOf(session);
+            if at is int {
+                _ = self.sessionOrder.remove(at);
+                self.sessionOrder.push(session);
+            }
             return self.conversations[session] ?: {};
         }
     }
@@ -623,7 +629,12 @@ isolated function connect(a2a:AgentCard card, string? schemeName, string? secret
         http:ClientConfiguration clientConfig, map<string> headers) returns a2a:Client|error {
     if schemeName is string && secret is string {
         a2a:InMemoryCredentialStore store = new ({[schemeName]: secret});
-        return new (card, clientConfig = clientConfig, headers = headers, credentials = store);
+        // The client sends the credentials of the first alternative it can satisfy, and an alternative that names no
+        // scheme is satisfied with none. Given a secret, it is handed only the alternative the secret is filed under,
+        // so the secret is sent.
+        a2a:AgentCard forClient = card.clone();
+        forClient.securityRequirements = [{[schemeName]: []}];
+        return new (forClient, clientConfig = clientConfig, headers = headers, credentials = store);
     }
     return new (card, clientConfig = clientConfig, headers = headers);
 }

@@ -987,10 +987,14 @@ public isolated class A2aToolKit {
 1. The toolkit obtains the Agent Card. If `agent` is a URL, the card is fetched with `clientConfig` and `headers`. A
    URL ending in `/.well-known/agent-card.json` is the card's own URL, and the rest of it is the base URL. The card is
    read once. Changes to the remote agent after this point are not seen by the toolkit.
-2. The toolkit determines the security scheme for `secret`. If the card has one or more security requirements, the
-   first requirement is used. If it names exactly one scheme, `secret` is filed under that scheme. If it names more
-   than one scheme, initialization fails, because a single `secret` cannot satisfy several schemes. If `secret` is
-   given and the card declares no scheme, initialization fails.
+2. The toolkit determines the security scheme for `secret`. The card's security requirements are alternatives, and
+   the schemes inside one are needed together. `secret` is filed under the scheme of the first alternative that names
+   exactly one scheme. An alternative that names no scheme means the agent also accepts calls without a credential.
+   If no alternative names a single scheme, none allows calls without a credential, and some alternative names
+   several schemes, initialization fails, because a single `secret` cannot satisfy several schemes. If `secret` is
+   given and no alternative names a single scheme, initialization fails. When `secret` is given, the client is
+   created with only the chosen alternative, so `secret` is sent even when the card also accepts calls without a
+   credential.
 3. The card MUST list an interface whose `protocolBinding` is `JSONRPC` or `HTTP+JSON`, for protocol version 1.0.
    No other binding is supported.
 4. The toolkit creates an `a2a:Client` from the card, with `clientConfig` and `headers`. The client takes the first
@@ -1124,7 +1128,7 @@ The first such call logs a warning.
 |-----------------------------------------------------------------------------------|----------------------------------------------------------------------|
 | The card cannot be fetched or parsed                                              | `ai:Error` from `init`, with the cause                               |
 | The card offers neither a `JSONRPC` nor an `HTTP+JSON` interface                  | `ai:Error` from `init`, listing the bindings the card offers         |
-| The card requires several security schemes together                               | `ai:Error` from `init`                                               |
+| Every security alternative requires several schemes together                      | `ai:Error` from `init`                                               |
 | `secret` is given and the card declares no security scheme                        | `ai:Error` from `init`                                               |
 | The client cannot be created from the card                                        | `ai:Error` from `init`, with the cause                               |
 | A call to the remote agent fails before it reports a task, for example with an authentication failure | An `ai:Error` naming the tool, with the `a2a:Error` as its cause, returned from the tool and reported to the model |
