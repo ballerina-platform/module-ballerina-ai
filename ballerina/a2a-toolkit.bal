@@ -426,7 +426,8 @@ public isolated class A2aToolKit {
         string progress = progressOf(task);
         time:Utc now = time:utcNow();
         if progress != entry.progress {
-            A2aPendingTask moved = entry.clone();
+            // A stored entry is read-only, and so is its clone, so the change is made on a copy of its fields.
+            A2aPendingTask moved = {...entry};
             moved.progress = progress;
             moved.progressAt = now;
             self.update(session, {replacePending: moved});

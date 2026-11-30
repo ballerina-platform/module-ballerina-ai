@@ -156,7 +156,8 @@ function testA2aToolKitGivesOneToolThatTakesOnlyTheRequest() returns error? {
     test:assertEquals(tool.name, "askScriptedAgent");
     test:assertEquals(tool.parameters, {
         "type": "object",
-        "properties": {"request": {"type": "string", "description": "The request or answer, in plain language."}},
+        "properties": {"request": {"type": "string", "description": "The request or answer, in plain language. Empty "
+            + "to check on an earlier request the agent is still working on."}},
         "required": ["request"]
     });
     test:assertTrue(tool.description.includes("[INPUT_REQUIRED]"), tool.description);
@@ -408,8 +409,8 @@ function testA2aAskSendsOneBlockingRequestToAnAgentThatCannotStream() returns er
 
 @test:Config {groups: ["a2a"]}
 function testA2aAskReportsATaskWhoseStreamWentSilentAndPicksItUpLater() returns error? {
-    // The stream may stay silent no longer than the HTTP timeout; "brief" is silent for a second.
-    A2aToolKit toolkit = check new (a2aScriptedAgentUrl, clientConfig = {timeout: 0.3});
+    // The stream may stay silent no longer than taskWaitTimeout; "brief" is silent for a second.
+    A2aToolKit toolkit = check new (a2aScriptedAgentUrl, taskWaitTimeout = 0.3);
     string first = check a2aAsk(toolkit, "brief");
     test:assertTrue(first.startsWith("[WORKING]"), first);
     test:assertFalse(first.includes("task id"), "the model never sees a task id");
@@ -418,8 +419,7 @@ function testA2aAskReportsATaskWhoseStreamWentSilentAndPicksItUpLater() returns 
     runtime:sleep(1.5);
     string later = check a2aAsk(toolkit, "echo is it done?");
     // The earlier result comes first, and the new request is sent in the same call.
-    test:assertTrue(later.startsWith("Result of an earlier request that was still running: brief work finished"),
-            later);
+    test:assertTrue(later.startsWith("Result of an earlier request (\"brief\"): brief work finished"), later);
     test:assertTrue(later.endsWith("brief work finished\n\nReply to the request you just sent: is it done?"), later);
 
     // With nothing pending, the request goes through.
@@ -428,12 +428,15 @@ function testA2aAskReportsATaskWhoseStreamWentSilentAndPicksItUpLater() returns 
 
 @test:Config {groups: ["a2a"]}
 function testA2aAskKeepsReportingATaskThatNeverFinishes() returns error? {
-    A2aToolKit toolkit = check new (a2aScriptedAgentUrl, clientConfig = {timeout: 0.3});
+    A2aToolKit toolkit = check new (a2aScriptedAgentUrl, taskWaitTimeout = 0.3);
     string first = check a2aAsk(toolkit, "slow");
     test:assertTrue(first.startsWith("[WORKING]"), first);
-    // The next call reads the task once and follows its stream again; it is still running.
-    string second = check a2aAsk(toolkit, "echo anything new?");
-    test:assertTrue(second.startsWith("[WORKING]"), second);
+    // A new request is sent meanwhile, and the task is still running.
+    test:assertEquals(check a2aAsk(toolkit, "echo anything new?"), "anything new?");
+    // An empty request checks on it: it follows the task's stream again, and the task is still running.
+    string checked = check a2aAsk(toolkit, "");
+    test:assertTrue(checked.startsWith("[WORKING] The agent is still working on 1 earlier request(s): \"slow\""),
+            checked);
 }
 
 @test:Config {groups: ["a2a"]}
@@ -732,17 +735,18 @@ function testA2aEarlierQuestionComesBeforeTheNewRequest() returns error? {
             "the next request answers the question");
 }
 
+// An agent that cannot stream answers at once with its task, so a task that outlasts the wait keeps its id and is
+// read by a later call, instead of being lost to a request timeout.
 @test:Config {groups: ["a2a"]}
-function testA2aBlockingCallWithNoReplySaysTheResultCannotBeFetched() returns error? {
+function testA2aAgentThatCannotStreamKeepsASlowTaskInsteadOfLosingIt() returns error? {
     a2a:AgentCard card = (check a2a:resolveAgentCard(a2aScriptedAgentUrl)).clone();
     card.capabilities.streaming = false;
-    A2aToolKit toolkit = check new (card, clientConfig = {timeout: 0.3});
-    string|error reply = a2aAsk(toolkit, "brief", "blocking");
-    if reply is string {
-        test:assertFail("a blocking call that times out has no reply: " + reply);
-    }
-    test:assertTrue(reply.message().includes("got no reply"), reply.message());
-    test:assertTrue(reply.message().includes("its result cannot be fetched"), reply.message());
+    A2aToolKit toolkit = check new (card, taskWaitTimeout = 0.3);
+    string first = check a2aAsk(toolkit, "brief", "blocking");
+    test:assertTrue(first.startsWith("[WORKING]"), first);
+    runtime:sleep(1.5);
+    test:assertEquals(check a2aAsk(toolkit, "", "blocking"),
+            "Result of an earlier request (\"brief\"): brief work finished");
 }
 
 @test:Config {groups: ["a2a"]}
