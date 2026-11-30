@@ -950,9 +950,9 @@ final ai:HttpServiceToolKit petStore = check new (spec.serviceUrl ?: "http://loc
 #### 4.3.4. A2A toolkit
 
 The `ai:A2aToolKit` gives an agent a single remote [Agent2Agent (A2A)](https://a2a-protocol.org/latest/specification/)
-agent as one tool, `ask<Name>`. During initialization it reads the remote agent's Agent Card and builds the tool
-described below. The model only writes the request. The toolkit keeps the conversation with the remote agent, continues
-a task the remote agent asked a question about, and waits for a task that takes a while. One toolkit wraps one remote
+agent as one tool, `ask<Name>`, the way Google ADK's `AgentTool` does with a `RemoteA2aAgent`. During initialization it
+reads the remote agent's Agent Card and builds the tool described below. The model only writes the request. Each call
+is independent: the toolkit keeps no conversation with the remote agent between calls. One toolkit wraps one remote
 agent, and several toolkits can be passed to the same agent.
 
 ```ballerina
@@ -963,18 +963,15 @@ public type A2aBaseToolKit distinct isolated object {
 public isolated class A2aToolKit {
     *A2aBaseToolKit;
 
-    public isolated function init(string|a2a:AgentCard agent,
-            http:ClientConfiguration clientConfig = {}, map<string> headers = {},
-            RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error?;
+    public isolated function init(string|a2a:AgentCard agent, http:ClientConfiguration clientConfig = {},
+            map<string> headers = {}, RequiresApproval requiresApproval = false, *A2aToolKitOptions options)
+            returns Error?;
 
     public isolated function getTools() returns ToolConfig[];
 }
 
 public type A2aToolKitOptions record {|
     int maxSkillsLength = 2048;
-    decimal taskWaitTimeout = 60;
-    decimal? cancelStalledTaskAfter = ();
-    int maxConversations = 1000;
 |};
 ```
 
@@ -982,22 +979,19 @@ public type A2aToolKitOptions record {|
 
 | Parameter          | Type                       | Default  | Meaning                                                                                                                                                              |
 |--------------------|----------------------------|----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `agent`            | `a2a:AgentCard\|string`    | Required | The base URL of the remote agent, the URL of its Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard`. A URL is resolved to the card with `a2a:resolveAgentCard`. A card is used as given and is not fetched again. |
-| `clientConfig`     | `http:ClientConfiguration` | `{}`     | Used both to fetch the card from a URL and by the client that calls the remote agent. Its `auth` is sent with every request (4.3.4.7). Its `timeout` is the timeout of each request; how long a call waits for a task is `taskWaitTimeout`. |
-| `headers`          | `map<string>`              | `{}`     | Headers sent with every request, the card fetch included, such as an API key header (4.3.4.7).                                                                        |
+| `agent`            | `string\|a2a:AgentCard`    | Required | The base URL of the remote agent, the URL of its Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard`. A URL is resolved to the card with `a2a:resolveAgentCard`. A card is used as given and is not fetched again. |
+| `clientConfig`     | `http:ClientConfiguration` | `{}`     | Used both to fetch the card from a URL and by the client that calls the remote agent. Its `auth` is sent with every request (4.3.4.5). Its `timeout` is how long the remote agent's stream may stay silent, or, for an agent that cannot stream, how long a call waits for its reply. |
+| `headers`          | `map<string>`              | `{}`     | Headers sent with every request, the card fetch included, such as an API key header (4.3.4.5).                                                                        |
 | `requiresApproval` | `ai:RequiresApproval`      | `false`  | Passed to the tool. `true` pauses every call for human approval; a function receives the proposed `request` and decides per call.                                     |
-| `maxSkillsLength`  | `int`                      | `2048`   | How many characters of the card's skills the tool description lists (4.3.4.3).                                                                                       |
-| `taskWaitTimeout`  | `decimal`                  | `60`     | How long one call waits for a task: how long its stream may stay silent, or how long the toolkit reads the task of an agent that cannot stream (4.3.4.5). |
-| `cancelStalledTaskAfter` | `decimal?`           | `()`     | Cancel a running task once it has shown no progress for this many seconds (4.3.4.5). `()` never cancels.                                                              |
-| `maxConversations` | `int`                      | `1000`   | How many conversations the toolkit remembers (4.3.4.4).                                                                                                             |
+| `maxSkillsLength`  | `int`                      | `2048`   | How many characters of the card's skills the tool description lists (4.3.4.3). A negative value is an `ai:Error` from `init`.                                         |
 
 ##### 4.3.4.2. Initialization
 
 1. The toolkit obtains the Agent Card. If `agent` is a URL, the card is fetched with `clientConfig` and `headers`. A
    URL ending in `/.well-known/agent-card.json`, or the older `/.well-known/agent.json`, is the card's own URL, and
    the rest of it is the base URL. `a2a:resolveAgentCard` takes a base URL, so a query string or fragment in `agent` is
-   not sent with the card request; a warning says so. The card is
-   read once. Changes to the remote agent after this point are not seen by the toolkit.
+   not sent with the card request; a warning says so. The card is read once. Changes to the remote agent after this
+   point are not seen by the toolkit.
 2. Credentials come from `clientConfig` and `headers`: a bearer token, basic credentials or an OAuth2 grant in
    `clientConfig.auth`, a client certificate in `clientConfig.secureSocket`, and an API key in a header in `headers`,
    under the header name the card or the gateway gives. Both are sent with every request, the card fetch included.
@@ -1009,10 +1003,7 @@ public type A2aToolKitOptions record {|
    interface the card lists that it can speak, as the specification orders interfaces by the agent's preference, and
    every call goes to that interface's URL over its binding. The tool behaves the same over either binding. A card
    passed as an `a2a:AgentCard` is the card in use, so a caller can verify the card's signature before passing it.
-5. When the card sets `capabilities.extendedAgentCard` and a credential is given (`clientConfig.auth` or `headers`), the toolkit reads the extended Agent Card
-   and describes the tool from it. If the extended card cannot be read, a warning is logged and the public card is
-   used.
-6. The toolkit builds the tool.
+5. The toolkit builds the tool.
 
 ##### 4.3.4.3. The tool
 
@@ -1020,7 +1011,7 @@ The toolkit provides exactly one tool.
 
 | Name         | Parameters        | Result                                         |
 |--------------|-------------------|------------------------------------------------|
-| `ask<Name>`  | `request: string` | The reply of the remote agent, as in 4.3.4.5.  |
+| `ask<Name>`  | `request: string` | The reply of the remote agent, as in 4.3.4.4.  |
 
 `<Name>` is derived from the name in the Agent Card:
 
@@ -1037,9 +1028,9 @@ The toolkit provides exactly one tool.
 The tool name is at most 63 characters long. It is registered through `ai:ToolStore`, so two toolkits that produce the
 same tool name are rejected when the agent is created.
 
-The tool's description tells the model to write the request with everything the remote agent needs, that the remote
-agent remembers earlier requests in the conversation, and what the `[INPUT_REQUIRED]` and `[WORKING]` replies mean.
-It also carries what the Agent Card says about the remote agent:
+The tool's description tells the model that each request is on its own, since the remote agent does not see the
+conversation or earlier requests, so the request must carry everything it needs. It also carries what the Agent Card
+says about the remote agent:
 
 1. The card's description is flattened to a single line and truncated to 1024 characters. A truncated text ends with
    `... [truncated]`. In every text taken from the card, double quotes are replaced with single quotes, so the text
@@ -1052,110 +1043,40 @@ It also carries what the Agent Card says about the remote agent:
    description to 240 characters, and only its first two examples are kept, each truncated to 200 characters. The line
    ends with a note that the skill was summarized. Other skills are not affected.
 5. At most 50 skills are listed, in at most `maxSkillsLength` characters together (2048 by default), since the
-   description goes to the model with every request. A final line says how many more skills the
-   card has.
+   description goes to the model with every request. A final line says how many more skills the card has.
 
-##### 4.3.4.4. Conversations
+##### 4.3.4.4. Calling the remote agent
 
-The toolkit keeps one conversation with the remote agent for each session of the calling agent. The session is read
-from the `ai:Context` the agent passes to the tool, which carries the session ID of its run (see [Section 4.5](#45-context)), and is the agent's default
-session when there is none. A conversation records the A2A `contextId`, the last task started in it, an open
-question (a task in `TASK_STATE_INPUT_REQUIRED` or `TASK_STATE_AUTH_REQUIRED` that the model was handed), and the
-tasks still running, each with the start of the request it works on. A2A allows several tasks in one context, so
-several tasks can be running at once. The model never sees a task id or a context id.
+Every call is independent. The toolkit sends a user message that contains `request` as its text, with no `contextId`,
+`taskId` or `referenceTaskIds`: the remote agent sees each request as a new conversation, and the toolkit keeps
+nothing between calls.
 
-A toolkit keeps at most `maxConversations` conversations (1000 by default). When there are more, the one used least
-recently is forgotten, and its next request starts a new conversation. A call whose conversation is forgotten while it
-runs records the conversation again when it returns.
+1. The message is sent with `sendStreamingMessage`, and the toolkit reads the stream: the task, then its status
+   updates and artifact updates, which it applies to the task (an artifact update with `append` adds its parts to the
+   artifact with the same id). It stops reading, and closes the stream, once the task's state is
+   `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, `TASK_STATE_REJECTED`,
+   `TASK_STATE_INPUT_REQUIRED`, or `TASK_STATE_AUTH_REQUIRED`. When the card does not set `capabilities.streaming`,
+   the toolkit sends one blocking `sendMessage` instead.
+2. If the remote agent replies with a message, the result is the text of its parts joined with a space: text as it
+   is, a data part as JSON, and a file part by its name, media type and URL (or its size when it is inline).
+3. For a task, `<text>` is the text of every artifact, one per line, or the text of the status message if there is
+   none, for a completed task; for any other state it is the text of the status message, or the artifacts' text if
+   it has none.
 
-The toolkit does not order calls in a conversation. A call made while another call in the same conversation is in
-flight, as when the model makes parallel tool calls to the same remote agent, is sent at once, and the remote agent
-handles requests that arrive together in one context as it sees fit. Each change a call makes to the conversation
-(a task added, a task finished, a question opened or answered) is made in one step under a lock, so calls that run
-at the same time do not lose each other's changes.
+   | The task                                                         | Result                                                                                 |
+   |------------------------------------------------------------------|----------------------------------------------------------------------------------------|
+   | `TASK_STATE_COMPLETED`                                           | `<text>`                                                                               |
+   | `TASK_STATE_INPUT_REQUIRED` or `TASK_STATE_AUTH_REQUIRED`        | An `ai:Error` saying that the remote agent needs more information, with `<text>`, and that the tool cannot answer it, so the model sends a complete request again |
+   | `TASK_STATE_FAILED`, `TASK_STATE_REJECTED`, `TASK_STATE_CANCELED` | An `ai:Error` naming the state, with `<text>`                                          |
+   | Any other state, when the stream ended or the blocking reply came first | An `ai:Error` saying that the remote agent stopped reporting before the task finished |
 
-Runs that do not pass a session id all use the default session, and so share one conversation with the remote agent.
-The first such call logs a warning.
+4. A stream that fails, or stays silent for longer than `clientConfig.timeout`, makes the call fail with an `ai:Error`
+   naming the tool, with the `a2a:Error` as its cause. When the remote agent cannot be reached at all, the message
+   also names the URL from the card that was called. The toolkit does not cancel the remote task.
 
-##### 4.3.4.5. Sending a request
+Calls are not ordered: calls made at the same time, as when the model makes parallel tool calls, are sent at once.
 
-1. The toolkit first reads each task of the conversation that is still running, once each, with `getTask`.
-   * A task whose status (state, timestamp and message, compared in full) is still the question the toolkit last
-     handed over has not acted on the answer sent after it; it is treated as still running, not as a new question.
-   * A task that settled in any state other than a question is forgotten, and its result (step 6) comes first in the
-     result of this call, as `Result of an earlier request ("<start of that request>"): <result>`.
-   * A task that settled in `TASK_STATE_INPUT_REQUIRED` or `TASK_STATE_AUTH_REQUIRED` becomes the conversation's open
-     question, and the result of this call is that question, saying which request it came from and that the new
-     request was not sent: the next request answers it. If the conversation already has an open question, the next
-     request can answer only one, so this task stays running and is handed over by a later call.
-   * A task the remote agent no longer knows (`a2a:TaskNotFoundError`) is forgotten, with a note saying so. A task
-     that cannot be read for another reason is kept, because it may still be running.
-   * A task still running is kept. When `cancelStalledTaskAfter` is set and the task's state, status timestamp and
-     number of artifact parts have not changed for that many seconds, the toolkit asks the remote agent to cancel it
-     (`cancelTask`), forgets it, and says so in the result: that it was cancelled only when the remote agent
-     confirmed it, otherwise that the toolkit stopped waiting and the agent did not confirm the cancellation. By
-     default a task is never cancelled, so a long task that reports nothing until it is done is left to finish.
-   * An empty `request` (only whitespace) is not sent. When reading the tasks turned up nothing, the first task still
-     running is followed as in step 5, so the call waits for it. The result is what was found, the open question if
-     there is one, or `[WORKING]` naming the requests still running. With nothing running and no question, it is an
-     `ai:Error`.
-2. The toolkit sends a user message that contains `request` as its text, with the conversation's `contextId` when it
-   has one.
-   * If the conversation has an open question, the message continues that task (`taskId`): the request is the answer.
-   * Otherwise, if there is a last task, the message starts a new task with `referenceTaskIds` set to the last task.
-     Tasks still running do not hold the request back.
-   The message is sent with `sendStreamingMessage`, so a call is one streamed request. When the card does not set
-   `capabilities.streaming`, the toolkit sends `sendMessage` with `configuration.returnImmediately` set, so the agent
-   answers at once with its task, and then reads the task with `getTask` until it settles or `taskWaitTimeout` has
-   passed, waiting 0.5 seconds before the first read and twice as long before each next one, up to 5 seconds. A slow
-   task is then reported as still running, with its id kept, instead of being lost to a request timeout.
-3. If the remote agent rejects the message with `a2a:TaskNotFoundError` and the message carried the conversation's
-   ids, the conversation is forgotten.
-   * When the request answered a question (the message continued a task), it is not sent again: on its own it would
-     reach the agent as an answer with no question. The result is an `ai:Error` telling the model to send the full
-     request again, including what the answer was about.
-   * Otherwise the request is sent once more as a new conversation, without the rejected ids; a direct reply to that
-     request that has no `contextId` does not bring them back.
-4. If the remote agent replies with a message, the result is the text of its parts joined with a space: text as it
-   is, a data part as JSON, and a file part by its name, media type and URL (or its size when it is inline). The
-   conversation keeps its `contextId`, and a question the request answered is closed.
-5. If the remote agent replies with a task, the toolkit reads the stream: the task, then its status updates and
-   artifact updates, which it applies to the task (an artifact update with `append` adds its parts to the artifact
-   with the same id). It stops reading, and closes the stream, once the task settles. A task is settled when its
-   state is `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, `TASK_STATE_REJECTED`,
-   `TASK_STATE_INPUT_REQUIRED`, or `TASK_STATE_AUTH_REQUIRED`. When the message continued a task, the first task in
-   the stream may be the task as it was before the remote agent saw the new message; the task is not settled until
-   its status (state, timestamp and message, compared in full) differs from the question the message answered. A
-   task that is already completed, or that asks something new, differs from it and settles at once. If the stream ends, fails, or stays silent for
-   longer than `taskWaitTimeout` before the task settles, the task is still running on the remote agent: the result
-   is `[WORKING]`, and the conversation records the task as running, so later calls read it (step 1). Streamed calls
-   use a client of their own whose timeout is `taskWaitTimeout`; every other request uses `clientConfig.timeout`.
-6. The result for a task depends on its state. For a completed task, `<text>` is the text of every artifact, one per
-   line, or the text of the status message if there is none. For any other state, `<text>` is the text of the status
-   message, which says what the agent needs or why it stopped, or the artifacts' text if it has none. If there is
-   neither, `<text>` is a note naming the state.
-
-   | State                                                          | Result                                                                                          |
-   |----------------------------------------------------------------|-------------------------------------------------------------------------------------------------|
-   | `TASK_STATE_COMPLETED`                                         | `<text>`                                                                                        |
-   | `TASK_STATE_INPUT_REQUIRED`                                    | `[INPUT_REQUIRED] <text>` and an instruction to call the tool again with the answer             |
-   | `TASK_STATE_AUTH_REQUIRED`                                     | `[AUTH_REQUIRED] <text>` and an instruction to tell the user; a warning is logged                |
-   | `TASK_STATE_FAILED`, `TASK_STATE_REJECTED`, `TASK_STATE_CANCELED` | `[<state>] <text>`                                                                           |
-   | Any other state, when the stream ended first                   | `[WORKING]` and an instruction to call the tool again later with an empty request, or to send a new request meanwhile |
-
-##### 4.3.4.6. Errors
-
-| Condition                                                                         | Reported as                                                          |
-|-----------------------------------------------------------------------------------|----------------------------------------------------------------------|
-| An option is out of range (`maxConversations` or `taskWaitTimeout` not positive, `cancelStalledTaskAfter` not positive, `maxSkillsLength` negative) | `ai:Error` from `init` |
-| The card cannot be fetched or parsed                                              | `ai:Error` from `init`, with the cause                               |
-| The card offers neither a `JSONRPC` nor an `HTTP+JSON` interface                  | `ai:Error` from `init`, listing the bindings the card offers         |
-| The client cannot be created from the card                                        | `ai:Error` from `init`, with the cause                               |
-| A call to the remote agent fails before it reports a task, for example with an authentication failure | An `ai:Error` naming the tool, with the `a2a:Error` as its cause, returned from the tool and reported to the model |
-| The remote agent cannot be reached at all                                         | As above; the message also names the URL from the card that was called |
-| The agent cannot stream, ignored `returnImmediately`, and its reply did not arrive  | As above, saying that the agent may still be working on the request but its result cannot be fetched |
-
-##### 4.3.4.7. Agents behind a gateway
+##### 4.3.4.5. Agents behind a gateway
 
 In production a remote agent is usually reached through an API gateway, which checks a credential on every request,
 the Agent Card included, while the agent behind it declares no security scheme of its own. The same two settings
@@ -1171,7 +1092,7 @@ cover it; both are sent with every request, the card fetch included:
 
 The gateway MUST serve a card whose interface URL is the gateway's own address for the agent; a card
 that lists the agent's internal address cannot be called from outside. A gateway that cuts long responses ends the
-stream before the task settles; the result is then `[WORKING]`, and the next call picks the task up (4.3.4.5).
+stream before the task settles; the call then fails (4.3.4.4).
 
 ```ballerina
 final ai:A2aToolKit planner = check new ("https://gateway.example.com/agents/planner",
@@ -1183,20 +1104,17 @@ final ai:A2aToolKit weather = check new ("https://gateway.example.com/agents/wea
 Requests signed per call, such as AWS Signature Version 4, are not supported, because `http:ClientConfiguration` has
 no way to sign a request.
 
-##### 4.3.4.8. Security considerations
+##### 4.3.4.6. Security considerations
 
-* Everything in the Agent Card is written by whoever operates the remote agent and becomes part of the prompt of the
-  calling agent. The toolkit flattens it, caps the description, and labels it as the remote agent's own text. This
-  reduces the risk of prompt injection but does not remove it, so connect only to agents you trust.
+* Everything in the Agent Card is written by whoever operates the remote agent, and its description and skills become
+  part of the prompt of the calling agent. The toolkit flattens them, caps them, and labels them as the remote agent's
+  own text. This reduces the
+  risk of prompt injection but does not remove it, so connect only to agents you trust.
 * The toolkit does not verify card signatures. To rely on a signature, verify the card first and pass the verified
   `a2a:AgentCard` as `agent`.
 * A credential (`clientConfig.auth` or `headers`) sent over plain `http://` to a host other than
   `localhost`, `*.localhost` or a loopback address can be read on the network. The toolkit does not refuse such a
   configuration, since an internal network may be trusted, but logs a warning when it is created. Use `https://`.
-* Conversations are kept apart by session id. Runs that do not pass a `sessionId` share the default session, and so
-  share one conversation with the remote agent: a question the remote agent asked one user can be answered by the
-  next. A warning is logged the first time it happens. A service that runs an agent for several users MUST pass a
-  `sessionId` per user.
 
 ```ballerina
 final ai:A2aToolKit tripPlanner = check new ("http://localhost:8000");
@@ -1300,9 +1218,6 @@ public isolated class Context {
   different type.
 * `getAccessToken` returns the access token obtained for the given tool (see [Section 4.4](#44-tool-authorization)),
   or an error when there is none.
-* A run does not change the context it is given. It works on a context of its own that reads and writes the given
-  context's entries and tool tokens and also carries the run's session ID, so runs of different sessions can share one
-  context at the same time.
 
 ```ballerina
 @ai:AgentTool

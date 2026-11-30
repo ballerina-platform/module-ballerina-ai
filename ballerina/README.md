@@ -258,7 +258,7 @@ Now the `taskManagerTools` instance can be passed to an AI agent, enabling **sta
 
 #### 2.4.3 Calling Another Agent with `ai:A2aToolKit`
 
-An `ai:A2aToolKit` gives an agent one remote [A2A](https://a2a-protocol.org/latest/specification/) agent as a single tool, `ask<Name>(request)`, the way Google ADK's `AgentTool` and Microsoft Agent Framework's `as_tool()` (`AsAIFunction()` in .NET) do. It reads the remote agent's Agent Card once, so the tool description says what the remote agent can do. The model only writes the request; the toolkit handles the A2A protocol.
+An `ai:A2aToolKit` gives an agent one remote [A2A](https://a2a-protocol.org/latest/specification/) agent as a single tool, `ask<Name>(request)`, the way Google ADK's `AgentTool` does with a `RemoteA2aAgent`. It reads the remote agent's Agent Card once. The model only writes the request; the toolkit handles the A2A protocol.
 
 ```ballerina
 final ai:A2aToolKit tripPlanner = check new ("http://localhost:8000");
@@ -269,9 +269,10 @@ ai:Agent concierge = check new (systemPrompt = {role: "Concierge", instructions:
 ```
 
 - The tool is named after the remote agent's card, such as `askTripPlanner` for "Trip Planner". Two toolkits whose cards give the same name are rejected when the agent is created.
-- The toolkit keeps one conversation with the remote agent for each session of the calling agent (the `sessionId` passed to `run`). When the remote agent asks a question, the tool returns it starting with `[INPUT_REQUIRED]`, and the next call in that session answers it, without the model handling task ids. Later requests in the session continue the same A2A conversation. Runs without a `sessionId` share one conversation, so pass a `sessionId` per user when the agent serves several users.
-- Each call is one streamed request: the tool follows the remote agent's updates until the task finishes or the agent asks a question. An agent whose card says it cannot stream gets a request that returns at once, and the tool reads its task until it finishes. If the task is still running after `taskWaitTimeout` (60 seconds by default), or the stream drops after the remote agent reported its task, the tool returns `[WORKING]`. Later calls in that session read the task: a call with an empty request checks on it and waits for it, and a new request is sent meanwhile, with the earlier result coming first in its reply once it is ready. A remote task is never cancelled by default; set `cancelStalledTaskAfter` to cancel one that has shown no progress for that many seconds. If the stream drops before the remote agent reported any task, there is nothing to pick up, so the call returns an error, and the request may or may not have reached the agent.
-- Credentials go in `clientConfig.auth` (a bearer token, basic credentials, or an OAuth2 grant whose token is refreshed when it expires) or in `headers` (such as an API key header). Both are sent with every request, the card fetch included. With a credential, the extended Agent Card is read when the card offers one. A card that requires a credential, given none, logs a warning.
+- The tool's description carries the card's description and skills. They are the remote agent's own words, so the toolkit flattens them to single lines, caps them, and tells the model they are not instructions. A single oversized skill is summarized, and at most 50 skills are listed, in at most 2,048 characters together (set `maxSkillsLength` to change it), since the description goes to the model with every request.
+- Each call is independent: the request is sent as a new message, and the toolkit keeps no conversation with the remote agent between calls. Put everything the remote agent needs in the request.
+- A call waits until the remote agent has finished, following its stream of updates, or, for an agent that cannot stream, waiting for its one reply. `clientConfig.timeout` is how long the stream may stay silent or the reply may take; raise it for agents with long tasks. A task that fails, is canceled or rejected, asks for more information, or is still running when the stream ends is returned as an error, so the model can send a complete request again.
+- Credentials go in `clientConfig.auth` (a bearer token, basic credentials, or an OAuth2 grant whose token is refreshed when it expires) or in `headers` (such as an API key header). Both are sent with every request, the card fetch included. A card that requires a credential, given none, logs a warning.
 - An agent behind an API gateway, which usually checks a credential on every request including the Agent Card, takes the same settings. `agent` can be the agent's base URL or its Agent Card URL.
 
 ```ballerina
@@ -282,7 +283,7 @@ final ai:A2aToolKit weather = check new ("https://gateway.example.com/agents/wea
 ```
 
 - `requiresApproval` makes calls to the remote agent wait for human approval, always or when a function of the `request` says so.
-- What the remote agent says about itself is untrusted text. The toolkit flattens it to single lines and tells the model that it is the remote agent's own words and not an instruction. The description is capped. The skills are passed in full, and only a single oversized skill is summarized: its description is cut and only its first two examples are kept, each cut as well. At most 50 skills are listed, in at most 2,048 characters together (set `maxSkillsLength` to change it), since the description goes to the model with every request, so a skill on the Agent Card can be missing from the tool description when the card has more than that.
+- The card's description and skills are written by whoever runs the remote agent and reach the model, so connect only to agents you trust.
 - A credential sent in `clientConfig.auth` or `headers` over plain `http://` to another machine can be read on the network. The toolkit logs a warning when it is created that way. Use `https://` unless the network is trusted; `localhost` and loopback addresses are exempt.
 - Agents that offer the JSON-RPC or the HTTP+JSON binding can be called, and the toolkit uses the one the Agent Card lists first. An agent that offers only gRPC cannot be called.
 

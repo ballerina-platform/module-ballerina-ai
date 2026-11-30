@@ -718,9 +718,6 @@ isolated function run(Agent agent, string instruction, string|Prompt query, int 
     // and append the user message for the current interaction.
     // After iterating and collecting execution steps in temporary memory,
     // update the actual memory in a single batch, including the system prompt and user message for this interaction.
-    // Tools in this run read its session ID from a context of its own, so the caller's context is not changed and
-    // runs sharing it at the same time do not see each other's session IDs.
-    Context runContext = context.forRun(sessionId);
     ChatMessage[]|MemoryError prevHistory = agent.memory.get(sessionId);
     if prevHistory is MemoryError {
         log:printDebug("Failed to retrieve conversation history from memory",
@@ -743,7 +740,7 @@ isolated function run(Agent agent, string instruction, string|Prompt query, int 
     int historyPrefixLength = history.length();
 
     Executor executor = new (agent, sessionId, maxIter,
-        progress = {instruction, query, context: runContext, executionId, history, responseSchema});
+        progress = {instruction, query, context, executionId, history, responseSchema});
     return executeAgentLoop(agent, executor, history, historyPrefixLength, verbose, agentId, executionId,
         sessionId, 0, [], [], runStartTime, "Agent execution paused for human approval");
 }
@@ -766,9 +763,6 @@ isolated function resumeRun(Agent agent, PendingApproval pendingApproval, map<Hu
         ResponseSchema? responseSchema = ())
         returns ExecutionTrace {
     string executionId = pendingApproval.executionId;
-    // Tools in this run read its session ID from a context of its own, so the caller's context is not changed and
-    // runs sharing it at the same time do not see each other's session IDs.
-    Context runContext = context.forRun(sessionId);
     log:printDebug("Agent resume loop started",
         agentId = agentId,
         executionId = executionId,
@@ -793,7 +787,7 @@ isolated function resumeRun(Agent agent, PendingApproval pendingApproval, map<Hu
     // so the resumed run exposes the same final-answer tool and binds its answer to that type. The
     // system message that instructs the model to use it is already in the persisted `history`.
     Executor executor = new (agent, sessionId, remainingBudget, seededFeedback = seeded,
-        progress = {instruction: "", query: "", context: runContext, executionId, history, responseSchema});
+        progress = {instruction: "", query: "", context, executionId, history, responseSchema});
     return executeAgentLoop(agent, executor, history, historyPrefixLength, verbose, agentId, executionId,
         sessionId, pendingApproval.iterationsUsed, pendingApproval.iterations, pendingApproval.toolCalls,
         pendingApproval.startTime, "Agent execution paused again for human approval");

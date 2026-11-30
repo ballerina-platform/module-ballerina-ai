@@ -103,11 +103,8 @@ function testA2aToolKitSendsClientConfigAuthToAGatewayOnEveryRequest() returns e
     Agent agent = check new (systemPrompt = {role: "Relay", instructions: "Pass every request on."},
         model = new A2aRelayMockLLM(), tools = [toolkit]);
 
-    // A question and its answer: the continuation goes through the gateway with the token too.
-    string question = check agent.run("ask", sessionId = "gw-token");
-    test:assertTrue(question.startsWith("[INPUT_REQUIRED] which one?"), question);
-    string answer = check agent.run("the small one", sessionId = "gw-token");
-    test:assertEquals(answer, "the small one");
+    string reply = check agent.run("echo through the gateway", sessionId = "gw-token");
+    test:assertEquals(reply, "through the gateway");
     string[] seen = a2aGatewayLog();
     test:assertTrue(seen.indexOf("GET /.well-known/agent-card.json allowed") is int, seen.toString());
     test:assertEquals(seen.filter(line => line.endsWith("refused")).length(), 0, seen.toString());
