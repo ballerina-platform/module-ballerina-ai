@@ -33,7 +33,7 @@ modules = [
 [[package]]
 org = "ballerina"
 name = "ai"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
 	{org = "ballerina", name = "a2a"},
 	{org = "ballerina", name = "cache"},
@@ -132,7 +132,7 @@ modules = [
 [[package]]
 org = "ballerina"
 name = "data.xmldata"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
 	{org = "ballerina", name = "jballerina.java"},
 	{org = "ballerina", name = "lang.object"}
@@ -144,7 +144,7 @@ modules = [
 [[package]]
 org = "ballerina"
 name = "data.yaml"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
 	{org = "ballerina", name = "jballerina.java"}
 ]
@@ -169,7 +169,7 @@ modules = [
 [[package]]
 org = "ballerina"
 name = "http"
-version = "2.18.2"
+version = "2.18.3"
 dependencies = [
 	{org = "ballerina", name = "auth"},
 	{org = "ballerina", name = "cache"},
@@ -349,7 +349,7 @@ modules = [
 [[package]]
 org = "ballerina"
 name = "math.vector"
-version = "1.2.0"
+version = "1.2.2"
 modules = [
 	{org = "ballerina", packageName = "math.vector", moduleName = "math.vector"}
 ]
@@ -428,7 +428,7 @@ dependencies = [
 [[package]]
 org = "ballerina"
 name = "otel"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
 	{org = "ballerina", name = "io"},
 	{org = "ballerina", name = "jballerina.java"},
@@ -440,7 +440,7 @@ dependencies = [
 [[package]]
 org = "ballerina"
 name = "random"
-version = "1.7.0"
+version = "1.7.2"
 dependencies = [
 	{org = "ballerina", name = "jballerina.java"},
 	{org = "ballerina", name = "time"}
