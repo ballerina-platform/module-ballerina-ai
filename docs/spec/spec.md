@@ -3,7 +3,7 @@
 _Owners_: @MohamedSabthar @shafreenAnfar @kalaiyarasiganeshalingam @RadCod3  
 _Reviewers_: @MohamedSabthar @shafreenAnfar @kalaiyarasiganeshalingam @RadCod3  
 _Created_: 2026/10/28  
-_Updated_: 2026/11/11  
+_Updated_: 2026/11/17  
 _Edition_: Swan Lake
 
 
@@ -40,6 +40,7 @@ The conforming implementation of the specification is released and included in t
         * 4.3.2. [MCP toolkit](#432-mcp-toolkit)
         * 4.3.3. [HTTP service toolkit](#433-http-service-toolkit)
             * 4.3.3.1. [Tools from OpenAPI specifications](#4331-tools-from-openapi-specifications)
+        * 4.3.4. [A2A toolkit](#434-a2a-toolkit)
     * 4.4. [Tool authorization](#44-tool-authorization)
     * 4.5. [Context](#45-context)
 5. [Agents](#5-agents)
@@ -944,6 +945,187 @@ public isolated function parseOpenApiSpec(map<json> openApiSpec)
 ```ballerina
 ai:HttpApiSpecification spec = check ai:extractToolsFromOpenApiSpecFile("petstore.yaml");
 final ai:HttpServiceToolKit petStore = check new (spec.serviceUrl ?: "http://localhost:9090", spec.tools);
+```
+
+#### 4.3.4. A2A toolkit
+
+The `ai:A2aToolKit` gives an agent a single remote [Agent2Agent (A2A)](https://a2a-protocol.org/latest/specification/)
+agent as one tool, `ask<Name>`, the way Google ADK's `AgentTool` does with a `RemoteA2aAgent`. During initialization it
+reads the remote agent's Agent Card and builds the tool described below. The model only writes the request. Each call
+is independent: the toolkit keeps no conversation with the remote agent between calls. One toolkit wraps one remote
+agent, and several toolkits can be passed to the same agent.
+
+```ballerina
+public type A2aBaseToolKit distinct isolated object {
+    *BaseToolKit;
+};
+
+public isolated class A2aToolKit {
+    *A2aBaseToolKit;
+
+    public isolated function init(string|a2a:AgentCard agent, http:ClientConfiguration clientConfig = {},
+            map<string> headers = {}, RequiresApproval requiresApproval = false, *A2aToolKitOptions options)
+            returns Error?;
+
+    public isolated function getTools() returns ToolConfig[];
+}
+
+public type A2aToolKitOptions record {|
+    int maxSkillsLength = 2048;
+|};
+```
+
+##### 4.3.4.1. Configuration
+
+| Parameter          | Type                       | Default  | Meaning                                                                                                                                                              |
+|--------------------|----------------------------|----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `agent`            | `string\|a2a:AgentCard`    | Required | The base URL of the remote agent, the URL of its Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard`. A URL is resolved to the card with `a2a:resolveAgentCard`. A card is used as given and is not fetched again. |
+| `clientConfig`     | `http:ClientConfiguration` | `{}`     | Used both to fetch the card from a URL and by the client that calls the remote agent. Its `auth` is sent with every request (4.3.4.5). Its `timeout` is how long the remote agent's stream may stay silent, or, for an agent that cannot stream, how long a call waits for its reply. |
+| `headers`          | `map<string>`              | `{}`     | Headers sent with every request, the card fetch included, such as an API key header (4.3.4.5).                                                                        |
+| `requiresApproval` | `ai:RequiresApproval`      | `false`  | Passed to the tool. `true` pauses every call for human approval; a function receives the proposed `request` and decides per call.                                     |
+| `maxSkillsLength`  | `int`                      | `2048`   | How many characters of the card's skills the tool description lists (4.3.4.3). A negative value is an `ai:Error` from `init`.                                         |
+
+##### 4.3.4.2. Initialization
+
+1. The toolkit obtains the Agent Card. If `agent` is a URL, the card is fetched with `clientConfig` and `headers`. A
+   URL ending in `/.well-known/agent-card.json`, or the older `/.well-known/agent.json`, is the card's own URL, and
+   the rest of it is the base URL. `a2a:resolveAgentCard` takes a base URL, so a query string or fragment in `agent` is
+   not sent with the card request; a warning says so. The card is read once. Changes to the remote agent after this
+   point are not seen by the toolkit.
+2. Credentials come from `clientConfig` and `headers`: a bearer token, basic credentials or an OAuth2 grant in
+   `clientConfig.auth`, a client certificate in `clientConfig.secureSocket`, and an API key in a header in `headers`,
+   under the header name the card or the gateway gives. Both are sent with every request, the card fetch included.
+   The card's security requirements are alternatives; when every one of them names a scheme (none allows calls
+   without a credential) and no credential is given, a warning is logged, since calls will likely be refused.
+3. The card MUST list an interface whose `protocolBinding` is `JSONRPC` or `HTTP+JSON`, for protocol version 1.0.
+   No other binding is supported.
+4. The toolkit creates an `a2a:Client` from the card, with `clientConfig` and `headers`. The client takes the first
+   interface the card lists that it can speak, as the specification orders interfaces by the agent's preference, and
+   every call goes to that interface's URL over its binding. The tool behaves the same over either binding. A card
+   passed as an `a2a:AgentCard` is the card in use, so a caller can verify the card's signature before passing it.
+5. The toolkit builds the tool.
+
+##### 4.3.4.3. The tool
+
+The toolkit provides exactly one tool.
+
+| Name         | Parameters        | Result                                         |
+|--------------|-------------------|------------------------------------------------|
+| `ask<Name>`  | `request: string` | The reply of the remote agent, as in 4.3.4.4.  |
+
+`<Name>` is derived from the name in the Agent Card:
+
+1. Every character that is not an ASCII letter or digit is removed, and the character that follows it, and the first
+   character, are converted to upper case. `tripPlanner` becomes `TripPlanner`, and `Trip Planner Agent` becomes
+   `TripPlannerAgent`.
+2. `<hash>` is the first eight hexadecimal characters of the SHA-256 digest of the whole name.
+3. If nothing remains, `<Name>` is `Agent<hash>`.
+4. If more than 60 characters remain, `<Name>` is the first 52 characters followed by `<hash>`. Two long names that
+   start alike therefore produce different tool names.
+5. Otherwise, if a character outside ASCII was removed, `<Name>` is the result of step 1 followed by `<hash>` (cut as
+   in step 4 if that makes it longer than 60 characters), so names written in other scripts do not collapse into one.
+
+The tool name is at most 63 characters long. It is registered through `ai:ToolStore`, so two toolkits that produce the
+same tool name are rejected when the agent is created.
+
+The tool's description tells the model that each request is on its own, since the remote agent does not see the
+conversation or earlier requests, so the request must carry everything it needs. It also carries what the Agent Card
+says about the remote agent:
+
+1. The card's description is flattened to a single line and truncated to 1024 characters. A truncated text ends with
+   `... [truncated]`. In every text taken from the card, double quotes are replaced with single quotes, so the text
+   cannot close the quotes it is shown in.
+2. The text is introduced by a sentence that tells the model that it is the remote agent's own text and not an
+   instruction.
+3. Every skill is listed on its own line with its name, id, description, tags, all of its examples, and its input
+   and output modes. Every text is flattened to a single line.
+4. A skill whose line is longer than 1024 characters is summarized: its name is truncated to 80 characters, its
+   description to 240 characters, and only its first two examples are kept, each truncated to 200 characters. The line
+   ends with a note that the skill was summarized. Other skills are not affected.
+5. At most 50 skills are listed, in at most `maxSkillsLength` characters together (2048 by default), since the
+   description goes to the model with every request. A final line says how many more skills the card has.
+
+##### 4.3.4.4. Calling the remote agent
+
+Every call is independent. The toolkit sends a user message that contains `request` as its text, with no `contextId`,
+`taskId` or `referenceTaskIds`: the remote agent sees each request as a new conversation, and the toolkit keeps
+nothing between calls.
+
+1. The message is sent with `sendStreamingMessage`, and the toolkit reads the stream: the task, then its status
+   updates and artifact updates, which it applies to the task (an artifact update with `append` adds its parts to the
+   artifact with the same id). It stops reading, and closes the stream, once the task's state is
+   `TASK_STATE_COMPLETED`, `TASK_STATE_FAILED`, `TASK_STATE_CANCELED`, `TASK_STATE_REJECTED`,
+   `TASK_STATE_INPUT_REQUIRED`, or `TASK_STATE_AUTH_REQUIRED`. When the card does not set `capabilities.streaming`,
+   the toolkit sends one blocking `sendMessage` instead.
+2. If the remote agent replies with a message, the result is the text of its parts joined with a space: text as it
+   is, a data part as JSON, and a file part by its name, media type and URL (or its size when it is inline).
+3. For a task, `<text>` is the text of every artifact, one per line, or the text of the status message if there is
+   none, for a completed task; for any other state it is the text of the status message, or the artifacts' text if
+   it has none.
+
+   | The task                                                         | Result                                                                                 |
+   |------------------------------------------------------------------|----------------------------------------------------------------------------------------|
+   | `TASK_STATE_COMPLETED`                                           | `<text>`                                                                               |
+   | `TASK_STATE_INPUT_REQUIRED` or `TASK_STATE_AUTH_REQUIRED`        | An `ai:Error` saying that the remote agent needs more information, with `<text>`, and that the tool cannot answer it, so the model sends a complete request again |
+   | `TASK_STATE_FAILED`, `TASK_STATE_REJECTED`, `TASK_STATE_CANCELED` | An `ai:Error` naming the state, with `<text>`                                          |
+   | Any other state, when the stream ended or the blocking reply came first | An `ai:Error` saying that the remote agent stopped reporting before the task finished |
+
+4. A stream that fails, or stays silent for longer than `clientConfig.timeout`, makes the call fail with an `ai:Error`
+   naming the tool, with the `a2a:Error` as its cause. When the remote agent cannot be reached at all, the message
+   also names the URL from the card that was called. The toolkit does not cancel the remote task.
+
+Calls are not ordered: calls made at the same time, as when the model makes parallel tool calls, are sent at once.
+
+##### 4.3.4.5. Agents behind a gateway
+
+In production a remote agent is usually reached through an API gateway, which checks a credential on every request,
+the Agent Card included, while the agent behind it declares no security scheme of its own. The same two settings
+cover it; both are sent with every request, the card fetch included:
+
+| The gateway asks for                                   | Configure                                                                                         |
+|--------------------------------------------------------|---------------------------------------------------------------------------------------------------|
+| A bearer token                                         | `clientConfig = {auth: {token: accessToken}}`                                                     |
+| An OAuth2 token, such as a client-credentials grant    | `clientConfig = {auth: {tokenUrl, clientId, clientSecret, scopes}}`. The token is fetched when needed and fetched again when it expires. |
+| An API key in a header                                 | `headers = {"X-API-Key": apiKey}`, with the header name the gateway uses                          |
+| Basic authentication or a self-signed JWT              | The matching `http:ClientConfiguration.auth` configuration                                        |
+| A client certificate (mutual TLS)                      | `clientConfig = {secureSocket: {key: {certFile, keyFile}}}`                                       |
+
+The gateway MUST serve a card whose interface URL is the gateway's own address for the agent; a card
+that lists the agent's internal address cannot be called from outside. A gateway that cuts long responses ends the
+stream before the task settles; the call then fails (4.3.4.4).
+
+```ballerina
+final ai:A2aToolKit planner = check new ("https://gateway.example.com/agents/planner",
+    clientConfig = {auth: {tokenUrl: "https://idp.example.com/oauth2/token", clientId, clientSecret}});
+final ai:A2aToolKit weather = check new ("https://gateway.example.com/agents/weather",
+    headers = {"X-API-Key": weatherApiKey});
+```
+
+Requests signed per call, such as AWS Signature Version 4, are not supported, because `http:ClientConfiguration` has
+no way to sign a request.
+
+##### 4.3.4.6. Security considerations
+
+* Everything in the Agent Card is written by whoever operates the remote agent, and its description and skills become
+  part of the prompt of the calling agent. The toolkit flattens them, caps them, and labels them as the remote agent's
+  own text. This reduces the
+  risk of prompt injection but does not remove it, so connect only to agents you trust.
+* The toolkit does not verify card signatures. To rely on a signature, verify the card first and pass the verified
+  `a2a:AgentCard` as `agent`.
+* A credential (`clientConfig.auth` or `headers`) sent over plain `http://` to a host other than
+  `localhost`, `*.localhost` or a loopback address can be read on the network. The toolkit does not refuse such a
+  configuration, since an internal network may be trusted, but logs a warning when it is created. Use `https://`.
+
+```ballerina
+final ai:A2aToolKit tripPlanner = check new ("http://localhost:8000");
+final ai:A2aToolKit packing = check new ("http://localhost:8003", headers = {"X-API-Key": packingKey},
+        requiresApproval = true);
+
+ai:Agent concierge = check new (
+    systemPrompt = {role: "Concierge", instructions: "Plan trips."},
+    model = model,
+    tools = [tripPlanner, packing]
+);
 ```
 
 ### 4.4. Tool authorization

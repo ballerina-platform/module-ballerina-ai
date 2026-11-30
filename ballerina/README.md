@@ -256,6 +256,37 @@ TaskManagerToolkit taskManagerTools = new;
 
 Now the `taskManagerTools` instance can be passed to an AI agent, enabling **stateful task management** through its tools.
 
+#### 2.4.3 Calling Another Agent with `ai:A2aToolKit`
+
+An `ai:A2aToolKit` gives an agent one remote [A2A](https://a2a-protocol.org/latest/specification/) agent as a single tool, `ask<Name>(request)`, the way Google ADK's `AgentTool` does with a `RemoteA2aAgent`. It reads the remote agent's Agent Card once. The model only writes the request; the toolkit handles the A2A protocol.
+
+```ballerina
+final ai:A2aToolKit tripPlanner = check new ("http://localhost:8000");
+final ai:A2aToolKit packing = check new ("http://localhost:8003", headers = {"X-API-Key": packingKey});
+
+ai:Agent concierge = check new (systemPrompt = {role: "Concierge", instructions: "Plan trips."},
+    model = model, tools = [tripPlanner, packing]);
+```
+
+- The tool is named after the remote agent's card, such as `askTripPlanner` for "Trip Planner". Two toolkits whose cards give the same name are rejected when the agent is created.
+- The tool's description carries the card's description and skills. They are the remote agent's own words, so the toolkit flattens them to single lines, caps them, and tells the model they are not instructions. A single oversized skill is summarized, and at most 50 skills are listed, in at most 2,048 characters together (set `maxSkillsLength` to change it), since the description goes to the model with every request.
+- Each call is independent: the request is sent as a new message, and the toolkit keeps no conversation with the remote agent between calls. Put everything the remote agent needs in the request.
+- A call waits until the remote agent has finished, following its stream of updates, or, for an agent that cannot stream, waiting for its one reply. `clientConfig.timeout` is how long the stream may stay silent or the reply may take; raise it for agents with long tasks. A task that fails, is canceled or rejected, asks for more information, or is still running when the stream ends is returned as an error, so the model can send a complete request again.
+- Credentials go in `clientConfig.auth` (a bearer token, basic credentials, or an OAuth2 grant whose token is refreshed when it expires) or in `headers` (such as an API key header). Both are sent with every request, the card fetch included. A card that requires a credential, given none, logs a warning.
+- An agent behind an API gateway, which usually checks a credential on every request including the Agent Card, takes the same settings. `agent` can be the agent's base URL or its Agent Card URL.
+
+```ballerina
+final ai:A2aToolKit planner = check new ("https://gateway.example.com/agents/planner",
+    clientConfig = {auth: {tokenUrl: "https://idp.example.com/oauth2/token", clientId, clientSecret}});
+final ai:A2aToolKit weather = check new ("https://gateway.example.com/agents/weather",
+    headers = {"X-API-Key": weatherApiKey});
+```
+
+- `requiresApproval` makes calls to the remote agent wait for human approval, always or when a function of the `request` says so.
+- The card's description and skills are written by whoever runs the remote agent and reach the model, so connect only to agents you trust.
+- A credential sent in `clientConfig.auth` or `headers` over plain `http://` to another machine can be read on the network. The toolkit logs a warning when it is created that way. Use `https://` unless the network is trusted; `localhost` and loopback addresses are exempt.
+- Agents that offer the JSON-RPC or the HTTP+JSON binding can be called, and the toolkit uses the one the Agent Card lists first. An agent that offers only gRPC cannot be called.
+
 ### 2.5 Define the Memory
 
 The `ai` module manages memory for individual user sessions using `Memory`. By default, agents are configured with memory that has a predefined capacity. To create a stateless agent, set `memory` to `()` when defining the agent. You can also customize the memory capacity or provide your own memory implementation. Example:
