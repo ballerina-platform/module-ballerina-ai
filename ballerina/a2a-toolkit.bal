@@ -18,7 +18,9 @@ import ballerina/a2a;
 import ballerina/crypto;
 import ballerina/http;
 import ballerina/lang.regexp;
+import ballerina/lang.runtime;
 import ballerina/log;
+import ballerina/time;
 import ballerina/uuid;
 
 // The tool is named `ask<Name>`. A name part of up to 60 characters keeps the tool name within the 64 characters that
@@ -39,16 +41,16 @@ const int A2A_MAX_SUMMARY_EXAMPLE_LENGTH = 200;
 const string A2A_CARD_PATH = "/.well-known/agent-card.json";
 const string A2A_LEGACY_CARD_PATH = "/.well-known/agent.json";
 
-// A task that shows no progress gets at most this many [WORKING] replies in a row. On the next call the toolkit stops
-// waiting for it, asks the remote agent to cancel it, and sends the new request.
-const int A2A_MAX_STALLED_REPLIES = 3;
+// How much of a request is kept with a task still running, to say which request a later result answers.
+const int A2A_REQUEST_EXCERPT_LENGTH = 80;
+
+// For an agent that cannot stream: the first pause before reading a task it is still working on again, and the
+// longest pause; each pause doubles.
+const decimal A2A_FIRST_CHECK_DELAY = 0.5;
+const decimal A2A_MAX_CHECK_DELAY = 5;
 
 // The tool description lists at most this many skills. How many characters they take is `maxSkillsLength`.
 const int A2A_MAX_SKILLS = 50;
-
-// How many conversations one toolkit remembers. Past this, the conversation used least recently is forgotten, and
-// its next request starts a new conversation with the remote agent.
-const int A2A_MAX_CONVERSATIONS = 1000;
 
 # Represents the base type of the A2A toolkits. Tooling uses it to recognize an A2A toolkit, the same way it uses
 # `ai:McpBaseToolKit` for MCP toolkits.
@@ -56,19 +58,53 @@ public type A2aBaseToolKit distinct isolated object {
     *BaseToolKit;
 };
 
-// Where one conversation with the remote agent stands: the A2A context it runs in, and the last task in it with the
-// state that task was last seen in.
+// A task an earlier call left running on the remote agent.
+type A2aPendingTask record {|
+    string taskId;
+    // The start of the request the task works on, so a later result can say which request it answers.
+    string request;
+    // What the task looked like when last seen (see `progressOf`), and when that last changed.
+    string progress;
+    time:Utc progressAt;
+    // For a task continued with an answer: the question it showed. A task that still shows it has not been seen to
+    // act on the answer, so the question is not handed to the model again as a new one.
+    a2a:TaskStatus asked?;
+|};
+
+// A question the remote agent asked (INPUT_REQUIRED or AUTH_REQUIRED) that the model was handed. The next request
+// answers it.
+type A2aQuestion record {|
+    string taskId;
+    a2a:TaskStatus status;
+|};
+
+// Where one conversation with the remote agent stands: the A2A context it runs in (the remote session), the last task
+// started in it, an open question, and the tasks still running. A2A allows several tasks in one context.
 type A2aConversation record {|
     string remoteSessionId?;
-    string taskId?;
-    a2a:TaskState taskState?;
-    // For a task still running: how many [WORKING] replies in a row found it showing no progress, and what it
-    // looked like the last time.
-    int stalledReplies?;
-    string progress?;
-    // The status of the question (INPUT_REQUIRED or AUTH_REQUIRED) the toolkit last handed to the model. The next
-    // call answers it, and a task that still shows exactly this status has not been seen to act on the answer.
-    a2a:TaskStatus interrupted?;
+    string lastTaskId?;
+    A2aQuestion question?;
+    A2aPendingTask[] pending?;
+|};
+
+// One change to a conversation, made in a single step under the lock (see `update`).
+type A2aChange record {|
+    string? remoteSessionId = ();
+    string? lastTaskId = ();
+    A2aQuestion? question = ();
+    boolean clearQuestion = false;
+    A2aPendingTask? addPending = ();
+    string? removePending = ();
+    A2aPendingTask? replacePending = ();
+|};
+
+// What reading the tasks earlier calls left running turned up: results and notices for the model, a question it has to
+// answer before anything else is sent, and the requests still running.
+type A2aPendingCheck record {|
+    string[] notes = [];
+    string? question = ();
+    boolean hasQuestion = false;
+    string[] running = [];
 |};
 
 // A task as read from the remote agent's stream, and whether it settled before the stream ended. A task that did not
@@ -83,6 +119,17 @@ public type A2aToolKitOptions record {|
     # How many characters of the remote agent's skills the tool description lists. The description goes to the model
     # with every request, so each character costs tokens on every call. Skills past the limit are counted, not listed
     int maxSkillsLength = 2048;
+    # How long one call waits for a task to finish before reporting it as still running: how long the task's stream
+    # may stay silent, or, for an agent that cannot stream, how long the toolkit keeps reading the task. A task still
+    # running is read again by later calls. `clientConfig.timeout` is the timeout of each request
+    decimal taskWaitTimeout = 60;
+    # Cancel a task an earlier call left running once it has shown no progress (no new state, status timestamp or
+    # artifact) for this many seconds, checked when a later call reads it. `()`, the default, never cancels: a long
+    # task that reports nothing until it is done is left to finish
+    decimal? cancelStalledTaskAfter = ();
+    # How many conversations, one per session of the calling agent, the toolkit remembers. Past this, the one used
+    # least recently is forgotten, and that session's next request starts a new conversation with the remote agent
+    int maxConversations = 1000;
 |};
 
 # Represents a toolkit that gives an agent one remote [A2A](https://a2a-protocol.org/latest/specification/) agent as
@@ -92,7 +139,8 @@ public type A2aToolKitOptions record {|
 # The model only writes the request. Everything else is the toolkit's job: it keeps one conversation with the remote
 # agent per session of the calling agent, continues a task the remote agent asked a question about, and waits for a
 # task to finish by following the remote agent's stream of updates, so one call is one streamed request. If the
-# stream ends before the task does, the task is reported as still running and the next call picks it up.
+# task is still running after `taskWaitTimeout`, it is reported as still running, and later calls read it: a call
+# with an empty request checks on it, and a new request is sent meanwhile, with the result coming with its reply.
 #
 # One instance wraps one remote agent. Add one instance per remote agent to the `tools` of an agent.
 #
@@ -106,6 +154,8 @@ public isolated class A2aToolKit {
     *A2aBaseToolKit;
 
     private final a2a:Client agentClient;
+    // The client for streamed calls. Its timeout is `taskWaitTimeout`, how long a task's stream may stay silent.
+    private final a2a:Client streamClient;
     private final ToolConfig[] & readonly tools;
     private final string toolName;
     // Where the card says calls go. Named in transport failures: behind a gateway, a card that still lists the
@@ -113,10 +163,12 @@ public isolated class A2aToolKit {
     private final string agentUrl;
     // Whether the card says the agent can stream. When it cannot, a call is one blocking request.
     private final boolean streamingEnabled;
+    private final decimal taskWaitTimeout;
+    private final decimal? cancelStalledTaskAfter;
+    private final int maxConversations;
+    // Conversations by session, least recently used first: a map keeps its insertion order.
     private final map<A2aConversation & readonly> conversations = {};
     private boolean warnedSharedSession = false;
-    // Session ids, least recently used first, to forget the oldest conversation once there are too many.
-    private final string[] sessionOrder = [];
 
     # Connects to the remote agent and builds its tool.
     #
@@ -136,20 +188,27 @@ public isolated class A2aToolKit {
     #            `clientConfig.auth` or `headers`. OAuth2, OpenID Connect and mutual TLS go in `clientConfig`
     # + clientConfig - Configuration for fetching the card and for every call, such as `auth`, `timeout`, and TLS
     #                  settings. `auth` is sent with every request, the card fetch included: a bearer token, or an
-    #                  OAuth2 grant whose token is fetched and refreshed as needed. `timeout` is also how long a task's
-    #                  stream may stay silent; a task that is silent for longer is reported as still running and
-    #                  picked up by the next call
+    #                  OAuth2 grant whose token is fetched and refreshed as needed. `timeout` is the timeout of each
+    #                  request; how long a call waits for a task is `taskWaitTimeout`
     # + headers - Headers sent with every request, the card fetch included, such as the API key header a gateway
     #             asks for
     # + requiresApproval - Whether a call to the tool needs human approval first. A function gets the proposed
     #                      `request` and decides per call
     # + options - Settings most callers leave at their defaults
     # + return - An `ai:Error` if the Agent Card cannot be read, if the remote agent offers neither a JSON-RPC nor an
-    #            HTTP+JSON interface, if the card requires several security schemes together, or if `secret` is given
-    #            and the card declares no scheme a single secret can be sent for
+    #            HTTP+JSON interface, if the card requires several security schemes together, if `secret` is given
+    #            and the card declares no scheme a single secret can be sent for, or if an option is out of range
     public isolated function init(string|a2a:AgentCard agent, string? name = (), string? secret = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error? {
+        if options.maxConversations < 1 || options.taskWaitTimeout <= 0d || options.maxSkillsLength < 0
+                || (options.cancelStalledTaskAfter ?: 1d) <= 0d {
+            return error Error("maxConversations, taskWaitTimeout and cancelStalledTaskAfter must be positive, and "
+                + "maxSkillsLength must not be negative");
+        }
+        self.taskWaitTimeout = options.taskWaitTimeout;
+        self.cancelStalledTaskAfter = options.cancelStalledTaskAfter;
+        self.maxConversations = options.maxConversations;
         a2a:AgentCard card;
         if agent is a2a:AgentCard {
             card = agent;
@@ -185,6 +244,18 @@ public isolated class A2aToolKit {
             return error Error(string `could not connect to agent "${displayName}" (${agentClient.message()})`);
         }
         self.agentClient = agentClient;
+        // Streamed calls get a client of their own, whose timeout is how long a task's stream may stay silent.
+        a2a:Client streamClient = agentClient;
+        if self.streamingEnabled && clientConfig.timeout != options.taskWaitTimeout {
+            http:ClientConfiguration streamConfig = {...clientConfig};
+            streamConfig.timeout = options.taskWaitTimeout;
+            a2a:Client|error forStreams = connect(card, schemeName, secret, streamConfig, headers);
+            if forStreams is error {
+                return error Error(string `could not connect to agent "${displayName}" (${forStreams.message()})`);
+            }
+            streamClient = forStreams;
+        }
+        self.streamClient = streamClient;
         self.agentUrl = check urlOfBinding(card, agentClient.getBinding());
         warnIfCredentialsAreNotEncrypted(agent, self.agentUrl, secret, clientConfig, headers, displayName);
 
@@ -213,12 +284,14 @@ public isolated class A2aToolKit {
                 + string `this conversation, only what you send it. It does remember your earlier requests in this `
                 + string `conversation, so a follow-up can refer to them. If the reply starts with [INPUT_REQUIRED], `
                 + string `the agent asked a question: call this tool again with the answer. If it starts with `
-                + string `[WORKING], the agent is still busy: call this tool again later to get the result.`
+                + string `[WORKING], the agent is still busy: call this tool again later with an empty request to get `
+                + string `the result. A new request can be sent meanwhile; earlier results come with its reply.`
                 + describeAgent(described, options.maxSkillsLength),
             parameters: {
                 "type": "object",
                 "properties": {
-                    "request": {"type": "string", "description": "The request or answer, in plain language."}
+                    "request": {"type": "string", "description": "The request or answer, in plain language. Empty "
+                        + "to check on an earlier request the agent is still working on."}
                 },
                 "required": ["request"]
             },
@@ -240,71 +313,42 @@ public isolated class A2aToolKit {
         if session == DEFAULT_SESSION_ID {
             self.warnSharedSession();
         }
+        // An empty request only checks on earlier requests: it is not sent.
+        boolean checkOnly = request.trim().length() == 0;
+
+        // Tasks that earlier calls left running are read first, so a result that arrived since comes with this call.
         // Calls in one conversation are not ordered: two that arrive at once both go to the remote agent, which
         // handles concurrent requests in a context as it sees fit.
-        A2aConversation conversation = self.conversationOf(session);
-
-        // A task left running by an earlier call is finished first. Sending the new request now would start a
-        // second task, and the earlier result would never reach the model.
-        string earlier = "";
-        string? pendingTaskId = conversation?.taskId;
-        a2a:TaskState? pendingState = conversation?.taskState;
-        if pendingTaskId is string && pendingState is a2a:TaskState && !isSettled(pendingState) {
-            a2a:Task|a2a:Error pending = self.agentClient->getTask({id: pendingTaskId});
-            if pending is a2a:Error && pending !is a2a:TaskNotFoundError {
-                // The agent could not be reached or failed; the task may still be running, so the conversation is
-                // kept and nothing new is sent.
-                return error Error(string `agent call "${self.toolName}" failed while reading the earlier request: `
-                    + self.describe(pending), pending);
-            }
-            if pending is a2a:Task {
-                // A task that still shows the question handed over last time has not moved on: the answer sent after
-                // it has not been seen to take effect, so the old question is not shown again as a new one.
-                a2a:TaskStatus? asked = conversation?.interrupted;
-                boolean unmoved = stillAsking(pending, asked);
-                A2aOutcome outcome = isSettled(pending.status.state) && !unmoved
-                    ? {task: pending, settled: true}
-                    : self.follow(pending, unmoved ? asked : ());
-                if !outcome.settled {
-                    int stalled = conversation?.progress == progressOf(outcome.task)
-                        ? (conversation?.stalledReplies ?: 0) + 1
-                        : 1;
-                    if stalled <= A2A_MAX_STALLED_REPLIES {
-                        self.remember(session, outcome, stalled);
-                        return string `[WORKING] The agent is still working on an earlier request, so the request `
-                            + string `you just sent was not delivered. Call ${self.toolName} again later, for `
-                            + string `example when the user asks about it, to get the earlier result, and send this `
-                            + string `request again then.`;
-                    }
-                    // Still running and showing no progress: stop waiting for it, and send the new request.
-                    boolean cancelled = self.abandon(outcome.task);
-                    string? keptSession = outcome.task?.contextId ?: conversation?.remoteSessionId;
-                    conversation = keptSession is string ? {remoteSessionId: keptSession} : {};
-                    self.store(session, conversation);
-                    earlier = abandonNotice(cancelled);
-                } else {
-                    self.remember(session, outcome);
-                    a2a:TaskState state = outcome.task.status.state;
-                    if state == a2a:TASK_STATE_INPUT_REQUIRED || state == a2a:TASK_STATE_AUTH_REQUIRED {
-                        // The question has to be answered before anything else is sent in this conversation.
-                        return self.replyFor(outcome) + " (This comes from an earlier request that was still "
-                            + "running. The request you just sent was not delivered: deal with this first, then "
-                            + "send that request again if it is still needed.)";
-                    }
-                    earlier = "Result of an earlier request that was still running: " + self.replyFor(outcome);
-                    conversation = self.conversationOf(session);
-                }
-            } else {
-                // The remote agent no longer knows the task, for example because it restarted. Nothing can be read
-                // from it, so the conversation starts over.
-                log:printWarn("A task left running on the remote agent can no longer be read; starting over",
-                        tool = self.toolName, taskId = pendingTaskId);
-                self.forget(session);
-                conversation = {};
-            }
+        A2aPendingCheck checked = self.checkPending(session, checkOnly);
+        string earlier = string:'join("\n\n", ...checked.notes);
+        string? question = checked.question;
+        if question is string {
+            // The next request answers this question, so the request just sent is held back.
+            string reply = checkOnly ? question : question + " (This comes from an earlier request. The request you "
+                + "just sent was not delivered: answer this first, then send that request again if it is still needed.)";
+            return earlier == "" ? reply : earlier + "\n\n" + reply;
         }
 
-        string|error reply = self.send(session, conversation, request);
+        if checkOnly {
+            A2aQuestion? open = self.conversationOf(session)?.question;
+            if open is A2aQuestion {
+                string asked = self.replyFor({task: {id: open.taskId, status: open.status}, settled: true});
+                return earlier == "" ? asked : earlier + "\n\n" + asked;
+            }
+            if checked.running.length() > 0 {
+                string running = string `[WORKING] The agent is still working on ${checked.running.length()} earlier `
+                    + string `request(s): ${string:'join(", ", ...quoted(checked.running))}. Call ${self.toolName} `
+                    + string `again later with an empty request to check, or send a new request.`;
+                return earlier == "" ? running : earlier + "\n\n" + running;
+            }
+            if earlier != "" {
+                return earlier;
+            }
+            return error Error(string `the request to agent call "${self.toolName}" is empty, and no earlier request `
+                + string `is still running: write the request for the agent`);
+        }
+
+        string|error reply = self.send(session, request);
         if earlier == "" {
             return reply;
         }
@@ -314,36 +358,113 @@ public isolated class A2aToolKit {
         return earlier + "\n\nReply to the request you just sent: " + reply;
     }
 
+    // Reads the tasks earlier calls left running, each with one `getTask`. A finished one is reported and forgotten.
+    // One that now asks a question becomes the conversation's question, unless the conversation already has one: the
+    // next request can answer only one, so another stays running until a later call. One still running stays, unless
+    // it has shown no progress for `cancelStalledTaskAfter`. With `waitForOne`, when nothing came of the reads, the first
+    // task still running is followed for up to `taskWaitTimeout`, so a call that only checks does not return at once.
+    private isolated function checkPending(string session, boolean waitForOne) returns A2aPendingCheck {
+        A2aConversation conversation = self.conversationOf(session);
+        A2aPendingTask[] pending = conversation?.pending ?: [];
+        A2aPendingCheck checked = {hasQuestion: conversation?.question is A2aQuestion};
+        [A2aPendingTask, a2a:Task][] stillRunning = [];
+        foreach A2aPendingTask entry in pending {
+            a2a:Task|a2a:Error read = self.agentClient->getTask({id: entry.taskId});
+            if read is a2a:TaskNotFoundError {
+                self.update(session, {removePending: entry.taskId});
+                checked.notes.push(string `An earlier request ("${entry.request}") can no longer be read: the agent `
+                    + string `no longer knows it. Send it again if it is still needed.`);
+                continue;
+            }
+            if read is a2a:Error {
+                // The agent could not be reached or failed; the task may still be running, so it is kept.
+                log:printWarn("Could not read a task left running on the remote agent", tool = self.toolName,
+                        taskId = entry.taskId, 'error = read);
+                checked.running.push(entry.request);
+                continue;
+            }
+            A2aOutcome outcome = {task: read, settled: isSettled(read.status.state) && !stillAsking(read, entry?.asked)};
+            if !self.settle(session, entry, outcome, checked) {
+                stillRunning.push([entry, read]);
+            }
+        }
+        if waitForOne && checked.notes.length() == 0 && checked.question is () && stillRunning.length() > 0 {
+            var [entry, task] = stillRunning[0];
+            A2aOutcome outcome = self.follow(task, entry?.asked);
+            if self.settle(session, entry, outcome, checked) {
+                stillRunning = stillRunning.slice(1);
+            }
+        }
+        foreach var [entry, _] in stillRunning {
+            checked.running.push(entry.request);
+        }
+        return checked;
+    }
+
+    // Records what became of a task an earlier call left running, and returns whether it is done with: a result or a
+    // question for the model, or a task the toolkit stopped waiting for. A task still running is kept.
+    private isolated function settle(string session, A2aPendingTask entry, A2aOutcome outcome,
+            A2aPendingCheck checked) returns boolean {
+        a2a:Task task = outcome.task;
+        if outcome.settled {
+            a2a:TaskState state = task.status.state;
+            if state == a2a:TASK_STATE_INPUT_REQUIRED || state == a2a:TASK_STATE_AUTH_REQUIRED {
+                if checked.hasQuestion {
+                    // The next request can answer only one question; this one is handed over by a later call.
+                    return false;
+                }
+                checked.hasQuestion = true;
+                self.update(session, {removePending: task.id, lastTaskId: task.id, remoteSessionId: task?.contextId,
+                    question: {taskId: task.id, status: task.status}});
+                checked.question = string `The earlier request "${entry.request}" got this: ${self.replyFor(outcome)}`;
+                return true;
+            }
+            self.update(session, {removePending: task.id, lastTaskId: task.id, remoteSessionId: task?.contextId});
+            checked.notes.push(string `Result of an earlier request ("${entry.request}"): ${self.replyFor(outcome)}`);
+            return true;
+        }
+        string progress = progressOf(task);
+        time:Utc now = time:utcNow();
+        if progress != entry.progress {
+            A2aPendingTask moved = entry.clone();
+            moved.progress = progress;
+            moved.progressAt = now;
+            self.update(session, {replacePending: moved});
+            return false;
+        }
+        decimal? stallLimit = self.cancelStalledTaskAfter;
+        if stallLimit is decimal && time:utcDiffSeconds(now, entry.progressAt) >= stallLimit {
+            boolean cancelled = self.abandon(task);
+            self.update(session, {removePending: task.id});
+            checked.notes.push(abandonNotice(cancelled, entry.request, stallLimit));
+            return true;
+        }
+        return false;
+    }
+
     // Sends the request in the conversation and returns what the model reads.
-    private isolated function send(string session, A2aConversation conversation, string request) returns string|error {
+    private isolated function send(string session, string request) returns string|error {
+        A2aConversation conversation = self.conversationOf(session);
         a2a:Message outbound = {messageId: uuid:createType4AsString(), role: a2a:ROLE_USER, parts: [{text: request}]};
         string? remoteSessionId = conversation?.remoteSessionId;
         if remoteSessionId is string {
             outbound.contextId = remoteSessionId;
         }
-        string? lastTaskId = conversation?.taskId;
-        a2a:TaskState? lastState = conversation?.taskState;
-        // A task waiting on the caller is continued: this request is the answer. Otherwise the request starts a new
+        // A question the agent asked is continued: this request is the answer. Otherwise the request starts a new
         // task in the same conversation, pointing at the last one so the agent can tell they are related.
-        boolean continuation = lastTaskId is string
-            && (lastState == a2a:TASK_STATE_INPUT_REQUIRED || lastState == a2a:TASK_STATE_AUTH_REQUIRED);
-        if lastTaskId is string {
-            if continuation {
-                outbound.taskId = lastTaskId;
-            } else {
-                outbound.referenceTaskIds = [lastTaskId];
-            }
+        A2aQuestion? question = conversation?.question;
+        string? lastTaskId = conversation?.lastTaskId;
+        if question is A2aQuestion {
+            outbound.taskId = question.taskId;
+        } else if lastTaskId is string {
+            outbound.referenceTaskIds = [lastTaskId];
         }
-
+        boolean continuation = question is A2aQuestion;
         // The question this request answers, to tell a task that has acted on the answer from one still showing it.
-        a2a:TaskStatus? asked = continuation ? conversation?.interrupted : ();
+        a2a:TaskStatus? asked = question?.status;
 
-        // One streamed request, like the other A2A frameworks. When the card says the agent cannot stream, the client
-        // sends one blocking request instead and hands back its reply as a one-event stream.
-        stream<a2a:StreamResponse, a2a:Error?>|a2a:Error result = self.agentClient->sendStreamingMessage({
-            message: outbound
-        });
-        if result is a2a:TaskNotFoundError && (continuation || remoteSessionId is string) {
+        A2aOutcome|a2a:Message|a2a:Error outcome = self.dispatch(outbound, asked);
+        if outcome is a2a:TaskNotFoundError && (continuation || remoteSessionId is string) {
             // The remote agent no longer knows the conversation. Its task was rejected, so nothing ran.
             self.forget(session);
             if continuation {
@@ -359,30 +480,68 @@ public isolated class A2aToolKit {
             // A new request is safe to send once more as a new conversation.
             log:printWarn("The remote agent no longer knows this conversation; starting a new one",
                     tool = self.toolName);
-            result = self.agentClient->sendStreamingMessage({
-                message: {messageId: uuid:createType4AsString(), role: a2a:ROLE_USER, parts: [{text: request}]}
-            });
+            outcome = self.dispatch({messageId: uuid:createType4AsString(), role: a2a:ROLE_USER, parts: [{text: request}]},
+                    ());
             // The rejected context is not the conversation any more, so a direct reply without a context of its own
             // must not bring it back.
             remoteSessionId = ();
         }
-        if result is a2a:Error {
-            return self.failed(result);
-        }
-        A2aOutcome|a2a:Message|a2a:Error outcome = self.read(result, asked);
         if outcome is a2a:Error {
             return self.failed(outcome);
         }
         if outcome is A2aOutcome {
-            self.remember(session, outcome);
+            a2a:Task task = outcome.task;
+            if !outcome.settled {
+                // Still running: a later call reads it. Its question, if it answered one, is no longer open.
+                A2aPendingTask entry = {taskId: task.id, request: singleLine(request, A2A_REQUEST_EXCERPT_LENGTH),
+                    progress: progressOf(task), progressAt: time:utcNow()};
+                if stillAsking(task, asked) {
+                    entry.asked = asked;
+                }
+                self.update(session, {addPending: entry, clearQuestion: continuation, remoteSessionId: task?.contextId,
+                    lastTaskId: task.id});
+                return self.replyFor(outcome);
+            }
+            a2a:TaskState state = task.status.state;
+            boolean asks = state == a2a:TASK_STATE_INPUT_REQUIRED || state == a2a:TASK_STATE_AUTH_REQUIRED;
+            self.update(session, {
+                question: asks ? {taskId: task.id, status: task.status} : (),
+                clearQuestion: continuation && !asks,
+                remoteSessionId: task?.contextId,
+                lastTaskId: task.id
+            });
             return self.replyFor(outcome);
         }
-        // A direct reply ends whatever task this conversation had, but keeps its context. Both arms are open records,
-        // so the compiler cannot narrow `outcome` after the check above.
+        // A direct reply keeps the conversation's context and answers any open question. Both arms are open records,
+        // so the compiler cannot narrow `outcome` after the checks above.
         a2a:Message reply = <a2a:Message>outcome;
-        string? replySessionId = reply?.contextId ?: remoteSessionId;
-        self.store(session, replySessionId is string ? {remoteSessionId: replySessionId} : {});
+        self.update(session, {remoteSessionId: reply?.contextId ?: remoteSessionId, clearQuestion: continuation});
         return partsText(reply.parts);
+    }
+
+    // Sends one message and reads what comes back. An agent that can stream gets one streamed request, like the
+    // other A2A frameworks, followed for up to `taskWaitTimeout` of silence. One that cannot gets a request that
+    // returns at once, and its task is then read until it settles or `taskWaitTimeout` has passed, so a slow task is
+    // not lost to a request timeout: it is reported as still running, with its id, and a later call reads it.
+    private isolated function dispatch(a2a:Message message, a2a:TaskStatus? asked)
+            returns A2aOutcome|a2a:Message|a2a:Error {
+        if self.streamingEnabled {
+            stream<a2a:StreamResponse, a2a:Error?>|a2a:Error events = self.streamClient->sendStreamingMessage({message});
+            if events is a2a:Error {
+                return events;
+            }
+            return self.read(events, asked);
+        }
+        a2a:Task|a2a:Message|a2a:Error reply = self.agentClient->sendMessage({message,
+            configuration: {returnImmediately: true}});
+        if reply is a2a:Error {
+            return reply;
+        }
+        if reply is a2a:Task {
+            return self.awaitTask(reply, asked);
+        }
+        // Both arms are open records, so the compiler cannot narrow `reply` after the check above.
+        return <a2a:Message>reply;
     }
 
     // An error's message, with the address that was called when the agent could not be reached at all.
@@ -391,20 +550,20 @@ public isolated class A2aToolKit {
             ? string `${err.message()} (calling ${self.agentUrl}, the address in the agent's card)`
             : err.message();
 
-    // A failed send. When the agent cannot stream, the call was one blocking request: if no reply came back, the agent
-    // may still be working on it, but no task id was received, so its result cannot be fetched later.
+    // A failed send. When the agent cannot stream and no reply came back at all, the agent ignored the request to
+    // answer at once and the request timed out: it may still be working on it, but no task id was received, so its
+    // result cannot be fetched later.
     private isolated function failed(a2a:Error err) returns Error {
         if !self.streamingEnabled && isTransportFailure(err) {
-            return error Error(string `agent call "${self.toolName}" got no reply: ${self.describe(err)}. This `
-                + string `agent cannot stream, so the call waited for one reply. The agent may still be working on `
-                + string `the request, but its result cannot be fetched; sending the request again starts it over.`,
-                err);
+            return error Error(string `agent call "${self.toolName}" got no reply: ${self.describe(err)}. The `
+                + string `agent may still be working on the request, but its result cannot be fetched; sending the `
+                + string `request again starts it over.`, err);
         }
         return error Error(string `agent call "${self.toolName}" failed: ${self.describe(err)}`, err);
     }
 
-    // Asks the remote agent to cancel a task the toolkit stopped waiting for. The new request is sent either way.
-    // Returns whether the remote agent confirmed the cancellation.
+    // Asks the remote agent to cancel a task the toolkit stopped waiting for. Returns whether the remote agent
+    // confirmed the cancellation.
     private isolated function abandon(a2a:Task task) returns boolean {
         a2a:Task|a2a:Error cancelled = self.agentClient->cancelTask({id: task.id});
         boolean confirmed = cancelled is a2a:Task;
@@ -430,8 +589,7 @@ public isolated class A2aToolKit {
     private isolated function replyFor(A2aOutcome outcome) returns string {
         a2a:Task task = outcome.task;
         if !outcome.settled {
-            return string `[WORKING] The agent is still working on this request. Call ${self.toolName} again later, `
-                + string `for example when the user asks about it, to get the result.`;
+            return self.workingReply();
         }
         string text = taskText(task);
         match task.status.state {
@@ -453,9 +611,13 @@ public isolated class A2aToolKit {
                 return string `[${task.status.state}] ${text}`;
             }
         }
-        return string `[WORKING] The agent is still working on this request. Call ${self.toolName} again later, `
-            + string `for example when the user asks about it, to get the result.`;
+        return self.workingReply();
     }
+
+    private isolated function workingReply() returns string =>
+        string `[WORKING] The agent is still working on this request. To get the result, call ${self.toolName} `
+            + string `again later with an empty request, for example when the user asks about it. A new request can `
+            + string `be sent meanwhile; its reply then comes with this result once it is ready.`;
 
     # Reads a task's stream of updates until the task settles or the stream ends.
     #
@@ -482,7 +644,7 @@ public isolated class A2aToolKit {
                 if task is () {
                     return next;
                 }
-                // The task exists and may still be running; the next call picks it up.
+                // The task exists and may still be running; a later call reads it.
                 log:printWarn("The remote agent's stream failed before the task settled", tool = self.toolName,
                         taskId = task.id, 'error = next);
                 return {task, settled: false};
@@ -518,17 +680,21 @@ public isolated class A2aToolKit {
         return {task, settled: isSettled(task.status.state) && !stale};
     }
 
-    # Follows a task that an earlier call left running, through the remote agent's task stream.
+    # Follows a task that an earlier call left running: through the remote agent's task stream when it can stream,
+    # otherwise by reading it until it settles or `taskWaitTimeout` has passed.
     #
     # + task - The task as just read
     # + asked - The question this task was last shown as, if its status is still that question
     # + return - The task, and whether it settled; a task that cannot be followed is reported as not settled
     private isolated function follow(a2a:Task task, a2a:TaskStatus? asked = ()) returns A2aOutcome {
-        stream<a2a:StreamResponse, a2a:Error?>|a2a:Error events = self.agentClient->subscribeToTask({id: task.id});
+        if !self.streamingEnabled {
+            return self.awaitTask(task, asked);
+        }
+        stream<a2a:StreamResponse, a2a:Error?>|a2a:Error events = self.streamClient->subscribeToTask({id: task.id});
         if events is a2a:Error {
-            // For example an agent that cannot stream, or a task that finished since it was read (a finished task
-            // cannot be subscribed to). The task is read once more, so a result that is already there is returned
-            // now instead of on the next call; otherwise it is reported as still running.
+            // For example a task that finished since it was read (a finished task cannot be subscribed to). The task
+            // is read once more, so a result that is already there is returned now instead of on a later call;
+            // otherwise it is reported as still running.
             log:printDebug("Could not follow the remote agent's task", tool = self.toolName, taskId = task.id,
                     'error = events);
             a2a:Task|a2a:Error latest = self.agentClient->getTask({id: task.id});
@@ -542,66 +708,113 @@ public isolated class A2aToolKit {
         return outcome is A2aOutcome ? outcome : {task, settled: false};
     }
 
-    // Module-visible, not private, so the tests can read and set where a conversation stands.
+    // For an agent that cannot stream: reads the task until it settles or `taskWaitTimeout` has passed, pausing a
+    // little longer before each read.
+    private isolated function awaitTask(a2a:Task task, a2a:TaskStatus? asked) returns A2aOutcome {
+        time:Utc deadline = time:utcAddSeconds(time:utcNow(), self.taskWaitTimeout);
+        decimal delay = A2A_FIRST_CHECK_DELAY;
+        a2a:Task latest = task;
+        while true {
+            if isSettled(latest.status.state) && !stillAsking(latest, asked) {
+                return {task: latest, settled: true};
+            }
+            decimal left = time:utcDiffSeconds(deadline, time:utcNow());
+            if left <= 0d {
+                return {task: latest, settled: false};
+            }
+            runtime:sleep(decimal:min(delay, left));
+            delay = decimal:min(delay * 2, A2A_MAX_CHECK_DELAY);
+            a2a:Task|a2a:Error read = self.agentClient->getTask({id: latest.id});
+            if read is a2a:Error {
+                log:printDebug("Could not read the remote agent's task", tool = self.toolName, taskId = latest.id,
+                        'error = read);
+                return {task: latest, settled: false};
+            }
+            latest = read;
+        }
+    }
+
+    // Module-visible, not private, so the tests can read and set where a conversation stands. A conversation that is
+    // read is the most recently used, even if the call fails before changing it.
     isolated function conversationOf(string session) returns A2aConversation {
         lock {
-            // A conversation that is read is the most recently used, even if the call fails before storing it.
-            int? at = self.sessionOrder.indexOf(session);
-            if at is int {
-                _ = self.sessionOrder.remove(at);
-                self.sessionOrder.push(session);
+            (A2aConversation & readonly)? conversation = self.conversations[session];
+            if conversation is () {
+                return {};
             }
-            return self.conversations[session] ?: {};
+            // A map keeps its insertion order, so moving a conversation to the end marks it as the most recent.
+            _ = self.conversations.remove(session);
+            self.conversations[session] = conversation;
+            return conversation;
         }
     }
 
-    // Records where the conversation stands after a task was seen. A task that did not settle is recorded as working,
-    // whatever its last state, so the next call reads it before sending anything.
-    private isolated function remember(string session, A2aOutcome outcome, int stalledReplies = 1) {
-        a2a:Task task = outcome.task;
-        A2aConversation earlier = self.conversationOf(session);
-        string? remoteSessionId = task?.contextId ?: earlier?.remoteSessionId;
-        A2aConversation conversation = {taskId: task.id,
-            taskState: outcome.settled ? task.status.state : a2a:TASK_STATE_WORKING};
-        if !outcome.settled {
-            conversation.stalledReplies = stalledReplies;
-            conversation.progress = progressOf(task);
-            // A task still showing the question has not acted on the answer yet: the question stays the baseline.
-            a2a:TaskStatus? asked = earlier?.interrupted;
-            if asked is a2a:TaskStatus && stillAsking(task, asked) {
-                conversation.interrupted = asked;
+    // Changes one conversation in a single step under the lock, so calls in one session that run at the same time do
+    // not lose each other's changes.
+    private isolated function update(string session, A2aChange change) {
+        A2aChange & readonly applied = change.cloneReadOnly();
+        lock {
+            A2aConversation conversation = (self.conversations[session] ?: {}).clone();
+            string? remoteSessionId = applied.remoteSessionId;
+            if remoteSessionId is string {
+                conversation.remoteSessionId = remoteSessionId;
             }
-        } else if task.status.state == a2a:TASK_STATE_INPUT_REQUIRED
-                || task.status.state == a2a:TASK_STATE_AUTH_REQUIRED {
-            conversation.interrupted = task.status;
+            string? lastTaskId = applied.lastTaskId;
+            if lastTaskId is string {
+                conversation.lastTaskId = lastTaskId;
+            }
+            A2aQuestion? question = applied.question;
+            if question is A2aQuestion {
+                conversation.question = question;
+            } else if applied.clearQuestion {
+                _ = conversation.removeIfHasKey("question");
+            }
+            A2aPendingTask? replaced = applied.replacePending;
+            A2aPendingTask[] pending = [];
+            foreach A2aPendingTask entry in conversation?.pending ?: [] {
+                if entry.taskId == applied.removePending {
+                    continue;
+                }
+                // A task that is still pending gets its newer state; one removed meanwhile is not brought back.
+                pending.push(replaced is A2aPendingTask && replaced.taskId == entry.taskId ? replaced : entry);
+            }
+            A2aPendingTask? added = applied.addPending;
+            if added is A2aPendingTask {
+                pending.push(added);
+            }
+            if pending.length() > 0 {
+                conversation.pending = pending;
+            } else {
+                _ = conversation.removeIfHasKey("pending");
+            }
+            self.put(session, conversation.cloneReadOnly());
         }
-        if remoteSessionId is string {
-            conversation.remoteSessionId = remoteSessionId;
-        }
-        self.store(session, conversation);
     }
 
+    // Module-visible so the tests can set where a conversation stands.
     isolated function store(string session, A2aConversation conversation) {
         A2aConversation & readonly entry = conversation.cloneReadOnly();
         lock {
-            int? at = self.sessionOrder.indexOf(session);
-            if at is int {
-                _ = self.sessionOrder.remove(at);
-            } else if self.sessionOrder.length() >= A2A_MAX_CONVERSATIONS {
-                _ = self.conversations.removeIfHasKey(self.sessionOrder.shift());
+            self.put(session, entry);
+        }
+    }
+
+    // Stores a conversation as the most recent, forgetting the least recently used one when there are too many.
+    // Called under the lock.
+    private isolated function put(string session, A2aConversation & readonly conversation) {
+        lock {
+            if self.conversations.hasKey(session) {
+                _ = self.conversations.remove(session);
+            } else if self.conversations.length() >= self.maxConversations {
+                _ = self.conversations.remove(self.conversations.keys()[0]);
             }
-            self.sessionOrder.push(session);
-            self.conversations[session] = entry;
+            self.conversations[session] = conversation;
         }
     }
 
     private isolated function forget(string session) {
         lock {
             _ = self.conversations.removeIfHasKey(session);
-            int? at = self.sessionOrder.indexOf(session);
-            if at is int {
-                _ = self.sessionOrder.remove(at);
-            }
         }
     }
 }
@@ -856,8 +1069,8 @@ isolated function warnIfCredentialsAreNotEncrypted(string|a2a:AgentCard agent, s
 }
 
 // What the model is told when the toolkit stopped waiting for a task that showed no progress.
-isolated function abandonNotice(boolean cancelled) returns string {
-    string stopped = string `An earlier request showed no progress after ${A2A_MAX_STALLED_REPLIES} checks`;
+isolated function abandonNotice(boolean cancelled, string request, decimal seconds) returns string {
+    string stopped = string `An earlier request ("${request}") showed no progress for ${seconds} seconds`;
     return cancelled
         ? stopped + ", so it was cancelled."
         : stopped + ", so the toolkit stopped waiting for it. The agent did not confirm that it was cancelled.";
