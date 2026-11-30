@@ -142,7 +142,7 @@ function testA2aAgentBaseUrlStripsOnlyTheCardPath() {
 function testA2aUnreachableAgentErrorNamesTheAddressFromTheCard() returns error? {
     // A card that still lists an address the caller cannot reach, as when a gateway does not rewrite it.
     // Named so the relay model's tool call (askScriptedAgent) finds it.
-    A2aToolKit toolkit = check new (a2aCard("Unreachable"), name = "scriptedAgent");
+    A2aToolKit toolkit = check new (a2aCard("Scripted Agent"));
     Agent agent = check new (systemPrompt = {role: "Relay", instructions: "Pass every request on."},
         model = new A2aRelayMockLLM(), tools = [toolkit]);
     string reply = check agent.run("echo hello", sessionId = "gw-unreachable");

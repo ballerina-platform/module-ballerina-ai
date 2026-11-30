@@ -125,8 +125,8 @@ function testA2aToolKitGivesOneToolThatTakesOnlyTheRequest() returns error? {
 }
 
 @test:Config {groups: ["a2a"]}
-function testA2aToolKitBuildsTheToolNameFromTheGivenName() returns error? {
-    A2aToolKit toolkit = check new (a2aCard("Card Name"), name = "tripPlanner");
+function testA2aToolKitBuildsTheToolNameFromTheCardName() returns error? {
+    A2aToolKit toolkit = check new (a2aCard("Trip Planner"));
     test:assertEquals(a2aOnlyTool(toolkit).name, "askTripPlanner");
 }
 

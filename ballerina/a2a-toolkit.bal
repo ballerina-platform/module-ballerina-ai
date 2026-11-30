@@ -180,8 +180,6 @@ public isolated class A2aToolKit {
     #
     # + agent - Base URL of the remote agent, such as `https://gateway.example.com/agents/planner`, or the URL of its
     #           Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard` to use as given
-    # + name - Name the tool name is built from, such as `tripPlanner` for `askTripPlanner`. Defaults to the name in
-    #          the Agent Card
     # + clientConfig - Configuration for fetching the card and for every call, such as `auth`, `timeout`, and TLS
     #                  settings. `auth` is sent with every request, the card fetch included: a bearer token, basic
     #                  credentials, or an OAuth2 grant whose token is fetched and refreshed as needed. `timeout` is the timeout of each
@@ -193,7 +191,7 @@ public isolated class A2aToolKit {
     # + options - Settings most callers leave at their defaults
     # + return - An `ai:Error` if the Agent Card cannot be read, if the remote agent offers neither a JSON-RPC nor an
     #            HTTP+JSON interface, or if an option is out of range
-    public isolated function init(string|a2a:AgentCard agent, string? name = (),
+    public isolated function init(string|a2a:AgentCard agent,
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error? {
         if options.maxConversations < 1 || options.taskWaitTimeout <= 0d || options.maxSkillsLength < 0
@@ -224,7 +222,7 @@ public isolated class A2aToolKit {
                 interfaces = from a2a:AgentInterface iface in card.supportedInterfaces
                     select iface.protocolBinding);
 
-        string displayName = singleLine(name ?: card.name, A2A_MAX_NAME_PART_LENGTH * 2);
+        string displayName = singleLine(card.name, A2A_MAX_NAME_PART_LENGTH * 2);
         boolean credentialGiven = clientConfig.auth !is () || headers.length() > 0;
         if requiresCredential(card) && !credentialGiven && clientConfig.secureSocket is () {
             log:printWarn("The agent's card requires a credential and none was given, so calls will likely be "
@@ -268,7 +266,8 @@ public isolated class A2aToolKit {
             }
         }
 
-        string toolName = string `ask${toolSuffix(name ?: card.name)}`;
+        // The tool is named after the remote agent, as its card names it.
+        string toolName = string `ask${toolSuffix(card.name)}`;
         self.toolName = toolName;
         // Built inline: a method on `self` cannot be called until every final field is assigned, but a reference to
         // one can be taken, which is what `ai:McpToolKit` does with `self.callTool` too.

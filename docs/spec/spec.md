@@ -963,7 +963,7 @@ public type A2aBaseToolKit distinct isolated object {
 public isolated class A2aToolKit {
     *A2aBaseToolKit;
 
-    public isolated function init(string|a2a:AgentCard agent, string? name = (),
+    public isolated function init(string|a2a:AgentCard agent,
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error?;
 
@@ -983,7 +983,6 @@ public type A2aToolKitOptions record {|
 | Parameter          | Type                       | Default  | Meaning                                                                                                                                                              |
 |--------------------|----------------------------|----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `agent`            | `a2a:AgentCard\|string`    | Required | The base URL of the remote agent, the URL of its Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard`. A URL is resolved to the card with `a2a:resolveAgentCard`. A card is used as given and is not fetched again. |
-| `name`             | `string?`                  | `()`     | The name the tool name is built from. `()` means the name in the Agent Card.                                                                                         |
 | `clientConfig`     | `http:ClientConfiguration` | `{}`     | Used both to fetch the card from a URL and by the client that calls the remote agent. Its `auth` is sent with every request (4.3.4.7). Its `timeout` is the timeout of each request; how long a call waits for a task is `taskWaitTimeout`. |
 | `headers`          | `map<string>`              | `{}`     | Headers sent with every request, the card fetch included, such as an API key header (4.3.4.7).                                                                        |
 | `requiresApproval` | `ai:RequiresApproval`      | `false`  | Passed to the tool. `true` pauses every call for human approval; a function receives the proposed `request` and decides per call.                                     |
@@ -1023,7 +1022,7 @@ The toolkit provides exactly one tool.
 |--------------|-------------------|------------------------------------------------|
 | `ask<Name>`  | `request: string` | The reply of the remote agent, as in 4.3.4.5.  |
 
-`<Name>` is derived from `name`, or from the name in the Agent Card when `name` is `()`:
+`<Name>` is derived from the name in the Agent Card:
 
 1. Every character that is not an ASCII letter or digit is removed, and the character that follows it, and the first
    character, are converted to upper case. `tripPlanner` becomes `TripPlanner`, and `Trip Planner Agent` becomes
