@@ -146,7 +146,7 @@ public type A2aToolKitOptions record {|
 #
 # ```ballerina
 # final ai:A2aToolKit tripPlanner = check new ("http://localhost:8000");
-# final ai:A2aToolKit packing = check new ("http://localhost:8003", secret = packingToken);
+# final ai:A2aToolKit packing = check new ("http://localhost:8003", headers = {"X-API-Key": packingKey});
 # ai:Agent concierge = check new (systemPrompt = {role: "Concierge", instructions: "Plan trips."},
 #     model = model, tools = [tripPlanner, packing]);
 # ```
@@ -175,30 +175,25 @@ public isolated class A2aToolKit {
     # The Agent Card is read once, here. Skills added to the remote agent later are not seen until the toolkit is
     # created again. A card passed as an `a2a:AgentCard` is used as given and is not fetched again, so a card
     # whose signature you verified stays the card in use. When the card offers an extended Agent Card and a credential
-    # is given (`secret`, `clientConfig.auth` or `headers`), the extended card is read too, and its skills are the ones
-    # the tool describes. If it cannot be read, the public card is used.
+    # is given (`clientConfig.auth` or `headers`), the extended card is read too, and its skills are the ones the tool
+    # describes. If it cannot be read, the public card is used.
     #
     # + agent - Base URL of the remote agent, such as `https://gateway.example.com/agents/planner`, or the URL of its
     #           Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard` to use as given
     # + name - Name the tool name is built from, such as `tripPlanner` for `askTripPlanner`. Defaults to the name in
     #          the Agent Card
-    # + secret - Credential for a remote agent whose card declares an API key in a header, or an HTTP bearer or basic
-    #            scheme. The card names the scheme the credential is filed under, so only the credential is given. It is
-    #            not sent when fetching the card; for an agent behind a gateway that protects the card too, use
-    #            `clientConfig.auth` or `headers`. OAuth2, OpenID Connect and mutual TLS go in `clientConfig`
     # + clientConfig - Configuration for fetching the card and for every call, such as `auth`, `timeout`, and TLS
-    #                  settings. `auth` is sent with every request, the card fetch included: a bearer token, or an
-    #                  OAuth2 grant whose token is fetched and refreshed as needed. `timeout` is the timeout of each
+    #                  settings. `auth` is sent with every request, the card fetch included: a bearer token, basic
+    #                  credentials, or an OAuth2 grant whose token is fetched and refreshed as needed. `timeout` is the timeout of each
     #                  request; how long a call waits for a task is `taskWaitTimeout`
-    # + headers - Headers sent with every request, the card fetch included, such as the API key header a gateway
-    #             asks for
+    # + headers - Headers sent with every request, the card fetch included, such as the API key header the agent or
+    #             its gateway asks for
     # + requiresApproval - Whether a call to the tool needs human approval first. A function gets the proposed
     #                      `request` and decides per call
     # + options - Settings most callers leave at their defaults
     # + return - An `ai:Error` if the Agent Card cannot be read, if the remote agent offers neither a JSON-RPC nor an
-    #            HTTP+JSON interface, if the card requires several security schemes together, if `secret` is given
-    #            and the card declares no scheme a single secret can be sent for, or if an option is out of range
-    public isolated function init(string|a2a:AgentCard agent, string? name = (), string? secret = (),
+    #            HTTP+JSON interface, or if an option is out of range
+    public isolated function init(string|a2a:AgentCard agent, string? name = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error? {
         if options.maxConversations < 1 || options.taskWaitTimeout <= 0d || options.maxSkillsLength < 0
@@ -230,16 +225,16 @@ public isolated class A2aToolKit {
                     select iface.protocolBinding);
 
         string displayName = singleLine(name ?: card.name, A2A_MAX_NAME_PART_LENGTH * 2);
-        A2aSecurity security = check securityFor(card, displayName, secret);
-        string? schemeName = security.schemeName;
-        boolean credentialGiven = secret is string || clientConfig.auth !is () || headers.length() > 0;
-        if security.credentialRequired && !credentialGiven && clientConfig.secureSocket is () {
+        boolean credentialGiven = clientConfig.auth !is () || headers.length() > 0;
+        if requiresCredential(card) && !credentialGiven && clientConfig.secureSocket is () {
             log:printWarn("The agent's card requires a credential and none was given, so calls will likely be "
-                    + "refused; pass `secret`, `clientConfig.auth` or `headers`", agentName = displayName);
+                    + "refused; pass `clientConfig.auth` or the header in `headers`", agentName = displayName);
         }
         self.streamingEnabled = card.capabilities.streaming == true;
 
-        a2a:Client|error agentClient = connect(card, schemeName, secret, clientConfig, headers);
+        // The card is already in hand, so it is not fetched again, and a caller-supplied, signature-verified card stays
+        // the card in use.
+        a2a:Client|error agentClient = new (card, clientConfig = clientConfig, headers = headers);
         if agentClient is error {
             return error Error(string `could not connect to agent "${displayName}" (${agentClient.message()})`);
         }
@@ -249,7 +244,7 @@ public isolated class A2aToolKit {
         if self.streamingEnabled && clientConfig.timeout != options.taskWaitTimeout {
             http:ClientConfiguration streamConfig = {...clientConfig};
             streamConfig.timeout = options.taskWaitTimeout;
-            a2a:Client|error forStreams = connect(card, schemeName, secret, streamConfig, headers);
+            a2a:Client|error forStreams = new (card, clientConfig = streamConfig, headers = headers);
             if forStreams is error {
                 return error Error(string `could not connect to agent "${displayName}" (${forStreams.message()})`);
             }
@@ -257,7 +252,7 @@ public isolated class A2aToolKit {
         }
         self.streamClient = streamClient;
         self.agentUrl = check urlOfBinding(card, agentClient.getBinding());
-        warnIfCredentialsAreNotEncrypted(agent, self.agentUrl, secret, clientConfig, headers, displayName);
+        warnIfCredentialsAreNotEncrypted(agent, self.agentUrl, clientConfig, headers, displayName);
 
         // The extended card is only served to a caller the agent can authenticate, so it is only worth asking for
         // when there is a credential, including one a gateway checks. A failure is not fatal: the public card still
@@ -822,84 +817,11 @@ public isolated class A2aToolKit {
     }
 }
 
-// What the card's security requirements mean for the toolkit: the scheme a `secret` is filed under, and whether a call
-// needs a credential at all.
-type A2aSecurity record {|
-    string? schemeName;
-    boolean credentialRequired;
-|};
-
-isolated function securityFor(a2a:AgentCard card, string displayName, string? secret) returns A2aSecurity|Error {
+// Whether every alternative in the card's security requirements needs a credential. An alternative that names no
+// scheme means the agent also accepts calls without one.
+isolated function requiresCredential(a2a:AgentCard card) returns boolean {
     a2a:SecurityRequirement[] requirements = card.securityRequirements ?: [];
-    // The requirements are alternatives, and the schemes inside one are all needed together. A single `secret` can
-    // satisfy an alternative that names one scheme the client can send it for.
-    boolean anonymousAllowed = requirements.length() == 0;
-    string? single = ();
-    string? sendable = ();
-    string[]? together = ();
-    foreach a2a:SecurityRequirement requirement in requirements {
-        string[] schemes = requirement.keys();
-        if schemes.length() == 0 {
-            anonymousAllowed = true;
-        } else if schemes.length() == 1 {
-            single = single ?: schemes[0];
-            if sendable is () && takesSecret(card.securitySchemes[schemes[0]]) {
-                sendable = schemes[0];
-            }
-        } else {
-            together = together ?: schemes;
-        }
-    }
-    if single is () && !anonymousAllowed && together is string[] {
-        // Every alternative needs several secrets, and a single `secret` cannot say which is which.
-        return error Error(string `agent "${displayName}" requires ${together.length()} security schemes `
-            + string `together (${string:'join(", ", ...together)}), which a single secret cannot satisfy`);
-    }
-    if secret is string && sendable is () {
-        if single is string {
-            return error Error(string `a secret was supplied for agent "${displayName}", but its card asks for `
-                + string `${schemeKind(card.securitySchemes[single])} (scheme "${single}"), which a secret cannot `
-                + string `carry; give the credential in clientConfig.auth (OAuth2, OpenID Connect) or `
-                + string `clientConfig.secureSocket (mutual TLS)`);
-        }
-        return error Error(string `a secret was supplied for agent "${displayName}", but its card declares `
-            + string `no security scheme to file it under`);
-    }
-    return {schemeName: sendable, credentialRequired: !anonymousAllowed};
-}
-
-// Whether the client can send a single secret for a scheme: an API key in a header, or an HTTP bearer or basic
-// credential. OAuth2 and OpenID Connect need a token exchange and mutual TLS a client certificate, which
-// `clientConfig` carries.
-isolated function takesSecret(a2a:SecurityScheme? scheme) returns boolean {
-    if scheme is a2a:ApiKeySecurityScheme {
-        return scheme.'in == "header";
-    }
-    if scheme is a2a:HttpAuthSecurityScheme {
-        string kind = scheme.scheme.toLowerAscii();
-        return kind == "bearer" || kind == "basic";
-    }
-    return false;
-}
-
-// A scheme's kind, as an error names it.
-isolated function schemeKind(a2a:SecurityScheme? scheme) returns string {
-    if scheme is a2a:ApiKeySecurityScheme {
-        return string `an API key in the ${scheme.'in}`;
-    }
-    if scheme is a2a:HttpAuthSecurityScheme {
-        return string `HTTP ${scheme.scheme} authentication`;
-    }
-    if scheme is a2a:OAuth2SecurityScheme {
-        return "OAuth2";
-    }
-    if scheme is a2a:OpenIdConnectSecurityScheme {
-        return "OpenID Connect";
-    }
-    if scheme is a2a:MutualTlsSecurityScheme {
-        return "mutual TLS";
-    }
-    return "a scheme the card does not declare";
+    return requirements.length() > 0 && requirements.every(requirement => requirement.keys().length() > 0);
 }
 
 // The URL the card gives for the binding the client chose, which is where every call goes. The client skips an
@@ -912,22 +834,6 @@ isolated function urlOfBinding(a2a:AgentCard card, a2a:ClientBinding binding) re
     }
     // Not expected: the client was built from this card for this binding.
     return error Error(string `the Agent Card lists no ${binding} interface for A2A 1.0`);
-}
-
-// Builds the client from the card already in hand, so the card is not fetched again and a caller-supplied,
-// signature-verified card stays the card in use.
-isolated function connect(a2a:AgentCard card, string? schemeName, string? secret,
-        http:ClientConfiguration clientConfig, map<string> headers) returns a2a:Client|error {
-    if schemeName is string && secret is string {
-        a2a:InMemoryCredentialStore store = new ({[schemeName]: secret});
-        // The client sends the credentials of the first alternative it can satisfy, and an alternative that names no
-        // scheme is satisfied with none. Given a secret, it is handed only the alternative the secret is filed under,
-        // so the secret is sent.
-        a2a:AgentCard forClient = card.clone();
-        forClient.securityRequirements = [{[schemeName]: []}];
-        return new (forClient, clientConfig = clientConfig, headers = headers, credentials = store);
-    }
-    return new (card, clientConfig = clientConfig, headers = headers);
 }
 
 // The agent's base URL. The card URL is accepted too, since gateways and registries often hand that out, and so is
@@ -1056,9 +962,9 @@ isolated function singleLine(string text, int maxLength) returns string {
 // A credential sent over plain HTTP to another machine can be read on the network. That is left to the caller, since an
 // internal network may be trusted, but it is said once, when the toolkit is created. The card is fetched from `agent`
 // and every call goes to the card's interface, so both addresses are checked.
-isolated function warnIfCredentialsAreNotEncrypted(string|a2a:AgentCard agent, string interfaceUrl, string? secret,
+isolated function warnIfCredentialsAreNotEncrypted(string|a2a:AgentCard agent, string interfaceUrl,
         http:ClientConfiguration clientConfig, map<string> headers, string displayName) {
-    if secret is () && headers.length() == 0 && clientConfig.auth is () {
+    if headers.length() == 0 && clientConfig.auth is () {
         return;
     }
     string[] urls = (agent is string) ? [agent, interfaceUrl] : [interfaceUrl];

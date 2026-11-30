@@ -963,7 +963,7 @@ public type A2aBaseToolKit distinct isolated object {
 public isolated class A2aToolKit {
     *A2aBaseToolKit;
 
-    public isolated function init(string|a2a:AgentCard agent, string? name = (), string? secret = (),
+    public isolated function init(string|a2a:AgentCard agent, string? name = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error?;
 
@@ -984,7 +984,6 @@ public type A2aToolKitOptions record {|
 |--------------------|----------------------------|----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `agent`            | `a2a:AgentCard\|string`    | Required | The base URL of the remote agent, the URL of its Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard`. A URL is resolved to the card with `a2a:resolveAgentCard`. A card is used as given and is not fetched again. |
 | `name`             | `string?`                  | `()`     | The name the tool name is built from. `()` means the name in the Agent Card.                                                                                         |
-| `secret`           | `string?`                  | `()`     | The credential for the security scheme the card requires, when it is an API key in a header or an HTTP bearer or basic scheme. It is not sent when fetching the card. `()` means no credential is sent. OAuth2, OpenID Connect and mutual TLS credentials go in `clientConfig`. |
 | `clientConfig`     | `http:ClientConfiguration` | `{}`     | Used both to fetch the card from a URL and by the client that calls the remote agent. Its `auth` is sent with every request (4.3.4.7). Its `timeout` is the timeout of each request; how long a call waits for a task is `taskWaitTimeout`. |
 | `headers`          | `map<string>`              | `{}`     | Headers sent with every request, the card fetch included, such as an API key header (4.3.4.7).                                                                        |
 | `requiresApproval` | `ai:RequiresApproval`      | `false`  | Passed to the tool. `true` pauses every call for human approval; a function receives the proposed `request` and decides per call.                                     |
@@ -1000,25 +999,18 @@ public type A2aToolKitOptions record {|
    the rest of it is the base URL. `a2a:resolveAgentCard` takes a base URL, so a query string or fragment in `agent` is
    not sent with the card request; a warning says so. The card is
    read once. Changes to the remote agent after this point are not seen by the toolkit.
-2. The toolkit determines the security scheme for `secret`. The card's security requirements are alternatives, and
-   the schemes inside one are needed together. `secret` is filed under the scheme of the first alternative that names
-   exactly one scheme a single secret can be sent for: an API key in a header, or an HTTP bearer or basic scheme.
-   An alternative that names no scheme means the agent also accepts calls without a credential.
-   If no alternative names a single scheme, none allows calls without a credential, and some alternative names
-   several schemes, initialization fails, because a single `secret` cannot satisfy several schemes. If `secret` is
-   given and no alternative names such a scheme, initialization fails, naming the scheme the card asks for when it
-   asks for one (OAuth2, OpenID Connect and mutual TLS credentials go in `clientConfig`). When `secret` is given, the
-   client is created with only the chosen alternative, so `secret` is sent even when the card also accepts calls
-   without a credential. When the card requires a credential and none is given (no `secret`, `clientConfig.auth`,
-   `clientConfig.secureSocket` or `headers`), a warning is logged, since calls will likely be refused.
+2. Credentials come from `clientConfig` and `headers`: a bearer token, basic credentials or an OAuth2 grant in
+   `clientConfig.auth`, a client certificate in `clientConfig.secureSocket`, and an API key in a header in `headers`,
+   under the header name the card or the gateway gives. Both are sent with every request, the card fetch included.
+   The card's security requirements are alternatives; when every one of them names a scheme (none allows calls
+   without a credential) and no credential is given, a warning is logged, since calls will likely be refused.
 3. The card MUST list an interface whose `protocolBinding` is `JSONRPC` or `HTTP+JSON`, for protocol version 1.0.
    No other binding is supported.
 4. The toolkit creates an `a2a:Client` from the card, with `clientConfig` and `headers`. The client takes the first
    interface the card lists that it can speak, as the specification orders interfaces by the agent's preference, and
    every call goes to that interface's URL over its binding. The tool behaves the same over either binding. A card
    passed as an `a2a:AgentCard` is the card in use, so a caller can verify the card's signature before passing it.
-5. When the card sets `capabilities.extendedAgentCard` and a credential is given (`secret`, `clientConfig.auth` or
-   `headers`), the toolkit reads the extended Agent Card
+5. When the card sets `capabilities.extendedAgentCard` and a credential is given (`clientConfig.auth` or `headers`), the toolkit reads the extended Agent Card
    and describes the tool from it. If the extended card cannot be read, a warning is logged and the public card is
    used.
 6. The toolkit builds the tool.
@@ -1159,8 +1151,6 @@ The first such call logs a warning.
 | An option is out of range (`maxConversations` or `taskWaitTimeout` not positive, `cancelStalledTaskAfter` not positive, `maxSkillsLength` negative) | `ai:Error` from `init` |
 | The card cannot be fetched or parsed                                              | `ai:Error` from `init`, with the cause                               |
 | The card offers neither a `JSONRPC` nor an `HTTP+JSON` interface                  | `ai:Error` from `init`, listing the bindings the card offers         |
-| Every security alternative requires several schemes together                      | `ai:Error` from `init`                                               |
-| `secret` is given and the card declares no scheme a single secret can be sent for | `ai:Error` from `init`, naming the scheme the card asks for          |
 | The client cannot be created from the card                                        | `ai:Error` from `init`, with the cause                               |
 | A call to the remote agent fails before it reports a task, for example with an authentication failure | An `ai:Error` naming the tool, with the `a2a:Error` as its cause, returned from the tool and reported to the model |
 | The remote agent cannot be reached at all                                         | As above; the message also names the URL from the card that was called |
@@ -1169,9 +1159,8 @@ The first such call logs a warning.
 ##### 4.3.4.7. Agents behind a gateway
 
 In production a remote agent is usually reached through an API gateway, which checks a credential on every request,
-the Agent Card included, while the agent behind it declares no security scheme of its own. `secret` does not fit that
-case, because it is filed under a scheme the card declares and is not sent when fetching the card. Use one of these
-instead; both are sent with every request, the card fetch included:
+the Agent Card included, while the agent behind it declares no security scheme of its own. The same two settings
+cover it; both are sent with every request, the card fetch included:
 
 | The gateway asks for                                   | Configure                                                                                         |
 |--------------------------------------------------------|---------------------------------------------------------------------------------------------------|
@@ -1202,8 +1191,7 @@ no way to sign a request.
   reduces the risk of prompt injection but does not remove it, so connect only to agents you trust.
 * The toolkit does not verify card signatures. To rely on a signature, verify the card first and pass the verified
   `a2a:AgentCard` as `agent`.
-* `secret` is kept in memory in an `a2a:InMemoryCredentialStore` and sent only to the remote agent it was given for.
-* A credential (`secret`, `clientConfig.auth` or `headers`) sent over plain `http://` to a host other than
+* A credential (`clientConfig.auth` or `headers`) sent over plain `http://` to a host other than
   `localhost`, `*.localhost` or a loopback address can be read on the network. The toolkit does not refuse such a
   configuration, since an internal network may be trusted, but logs a warning when it is created. Use `https://`.
 * Conversations are kept apart by session id. Runs that do not pass a `sessionId` share the default session, and so
@@ -1213,7 +1201,8 @@ no way to sign a request.
 
 ```ballerina
 final ai:A2aToolKit tripPlanner = check new ("http://localhost:8000");
-final ai:A2aToolKit packing = check new ("http://localhost:8003", secret = packingToken, requiresApproval = true);
+final ai:A2aToolKit packing = check new ("http://localhost:8003", headers = {"X-API-Key": packingKey},
+        requiresApproval = true);
 
 ai:Agent concierge = check new (
     systemPrompt = {role: "Concierge", instructions: "Plan trips."},

@@ -85,48 +85,6 @@ function testA2aToolKitFailsForAnUnreachableAgent() {
 }
 
 @test:Config {groups: ["a2a"]}
-function testA2aToolKitRejectsASecretWithNoDeclaredScheme() {
-    A2aToolKit|Error toolkit = new (a2aCard("No Scheme"), secret = "shh");
-    if toolkit is A2aToolKit {
-        test:assertFail("expected construction to fail: the card declares no security scheme");
-    }
-    test:assertTrue(toolkit.message().includes("No Scheme"), toolkit.message());
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aToolKitRejectsSchemesThatNeedSeveralSecrets() {
-    A2aToolKit|Error toolkit = new (a2aCard("Two Schemes", [{"apiKey": [], "bearer": []}]), secret = "shh");
-    if toolkit is A2aToolKit {
-        test:assertFail("expected construction to fail: a single secret cannot satisfy two schemes");
-    }
-    test:assertTrue(toolkit.message().includes("2 security schemes"), toolkit.message());
-}
-
-// The client cannot send a single secret for OpenID Connect, OAuth2 or mutual TLS, so a secret for one would never
-// arrive; init says where that credential goes instead.
-@test:Config {groups: ["a2a"]}
-function testA2aToolKitRejectsASecretForASchemeItCannotBeSentFor() {
-    a2a:AgentCard card = a2aCard("OpenID Agent", [{"oidc": []}]);
-    a2a:OpenIdConnectSecurityScheme oidc = {openIdConnectUrl: "https://id.example.com/.well-known/openid-configuration"};
-    card.securitySchemes = {"oidc": oidc};
-    A2aToolKit|Error toolkit = new (card, secret = "shh");
-    if toolkit is A2aToolKit {
-        test:assertFail("a secret for an OpenID Connect scheme cannot be sent");
-    }
-    test:assertTrue(toolkit.message().includes("OpenID Connect (scheme \"oidc\")"), toolkit.message());
-    test:assertTrue(toolkit.message().includes("clientConfig.auth"), toolkit.message());
-    // Without a secret the card is fine: the credential goes in clientConfig.auth.
-    A2aToolKit|Error withoutSecret = new (card);
-    test:assertTrue(withoutSecret is A2aToolKit);
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aToolKitAcceptsASecretForADeclaredScheme() returns error? {
-    A2aToolKit toolkit = check new (a2aCard("Secured", [{"bearer": []}]), secret = "shh");
-    test:assertEquals(a2aOnlyTool(toolkit).name, "askSecured");
-}
-
-@test:Config {groups: ["a2a"]}
 function testA2aToolKitNamesTheBindingsAnAgentDoesOffer() {
     a2a:AgentCard card = a2aCard("Grpc Only", interfaces = [
                 {url: "localhost:2", protocolBinding: "GRPC", protocolVersion: "1.0"}
@@ -601,28 +559,14 @@ function testA2aToolDescribesTheExtendedCardWhenItCanBeRead() returns error? {
     // The credential is only sent when the card defines the scheme it is filed under.
     a2a:HttpAuthSecurityScheme bearer = {scheme: "Bearer"};
     card.securitySchemes = {"bearer": bearer};
-    A2aToolKit toolkit = check new (card, secret = "shh");
+    A2aToolKit toolkit = check new (card, clientConfig = {auth: {token: "shh"}});
     string description = a2aOnlyTool(toolkit).description;
     test:assertTrue(description.includes("Admin (id admin)"), "the gated skill from the extended card is described");
 
     // The endpoint answers 401 unless the credential arrives, so the card above was read with it, and a wrong one
     // leaves only the public card.
-    A2aToolKit wrong = check new (card, secret = "not-the-secret");
+    A2aToolKit wrong = check new (card, clientConfig = {auth: {token: "not-the-secret"}});
     test:assertFalse(a2aOnlyTool(wrong).description.includes("Admin"), "a credential the agent refuses");
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aSendsTheSecretWhenTheCardAlsoAllowsAnonymousCalls() returns error? {
-    // The first alternative needs no credential. Given a secret, the toolkit still sends it under the scheme it chose:
-    // the endpoint answers 401 without "Bearer shh", so the gated skill shows that the header arrived.
-    a2a:AgentCard card = a2aCard("Extended Agent", [{}, {"bearer": []}], extendedAgentCard = true, interfaces = [
-                {url: string `http://localhost:${A2A_EXTENDED_CARD_TEST_PORT}`, protocolBinding: "HTTP+JSON", protocolVersion: "1.0"}
-            ], skills = [{id: "public", name: "Public", description: "Open to everyone", tags: []}]);
-    a2a:HttpAuthSecurityScheme bearer = {scheme: "Bearer"};
-    card.securitySchemes = {"bearer": bearer};
-    A2aToolKit toolkit = check new (card, secret = "shh");
-    test:assertTrue(a2aOnlyTool(toolkit).description.includes("Admin (id admin)"),
-            "the secret was sent although the card also allows anonymous calls");
 }
 
 @test:Config {groups: ["a2a"]}
@@ -630,7 +574,7 @@ function testA2aToolKeepsThePublicCardWhenTheExtendedOneCannotBeRead() returns e
     // The card claims an extended card, but nothing serves one at this address.
     a2a:AgentCard card = a2aCard("Claims Extended", [{"bearer": []}], extendedAgentCard = true,
             skills = [{id: "open", name: "Open", description: "Open to everyone", tags: []}]);
-    A2aToolKit toolkit = check new (card, secret = "shh");
+    A2aToolKit toolkit = check new (card, clientConfig = {auth: {token: "shh"}});
     string description = a2aOnlyTool(toolkit).description;
     test:assertTrue(description.includes("Open (id open)"), description);
 }
@@ -672,30 +616,6 @@ function testA2aCallsInTheSameConversationAreNotHeldBack() returns error? {
     string secondReply = check wait second;
     test:assertEquals(firstReply, "brief work finished");
     test:assertEquals(secondReply, "brief work finished");
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aUsesTheSingleSchemeAlternativeWhenAnEarlierOneNeedsSeveral() returns error? {
-    // The requirements are alternatives: the first needs two secrets, the second only a bearer token.
-    A2aToolKit toolkit = check new (a2aCard("Alternatives", [{"apiKey": [], "secondFactor": []}, {"bearer": []}]),
-            secret = "shh");
-    test:assertEquals(toolkit.getTools().length(), 1);
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aUsesTheSchemeWhenAnEarlierAlternativeNeedsNoCredential() returns error? {
-    A2aToolKit toolkit = check new (a2aCard("Optional Auth", [{}, {"bearer": []}]), secret = "shh");
-    test:assertEquals(toolkit.getTools().length(), 1);
-}
-
-@test:Config {groups: ["a2a"]}
-function testA2aRejectsACardWhoseEveryAlternativeNeedsSeveralSchemes() {
-    A2aToolKit|Error toolkit = new (a2aCard("All Several",
-            [{"apiKey": [], "bearer": []}, {"oauth": [], "mutualTls": []}]), secret = "shh");
-    test:assertTrue(toolkit is Error);
-    if toolkit is Error {
-        test:assertTrue(toolkit.message().includes("requires 2 security schemes together"), toolkit.message());
-    }
 }
 
 @test:Config {groups: ["a2a"]}
@@ -898,4 +818,12 @@ function testA2aAgentBaseUrlAcceptsCardUrls() {
     test:assertEquals(agentBaseUrl("https://gw.example.com/a/.well-known/agent-card.json?api-version=2"),
             "https://gw.example.com/a", "a query string cannot be sent with the card request");
     test:assertEquals(agentBaseUrl("https://gw.example.com/a?key=1#top"), "https://gw.example.com/a");
+}
+
+@test:Config {groups: ["a2a"]}
+function testA2aToolKitTellsWhenTheCardRequiresACredential() {
+    test:assertFalse(requiresCredential(a2aCard("Open")), "no requirements");
+    test:assertTrue(requiresCredential(a2aCard("Secured", [{"bearer": []}])));
+    test:assertTrue(requiresCredential(a2aCard("Either", [{"apiKey": []}, {"bearer": []}])));
+    test:assertFalse(requiresCredential(a2aCard("Optional", [{}, {"bearer": []}])), "an alternative needs none");
 }
