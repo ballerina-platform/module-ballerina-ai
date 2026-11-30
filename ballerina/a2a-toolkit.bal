@@ -35,8 +35,9 @@ const int A2A_MAX_CARD_TEXT_LENGTH = 1024;
 const int A2A_MAX_SKILL_TEXT_LENGTH = 1024;
 const int A2A_MAX_SUMMARY_EXAMPLE_LENGTH = 200;
 
-// Where an agent serves its Agent Card, relative to its base URL.
+// Where an agent serves its Agent Card, relative to its base URL, and where A2A 0.2 agents served it.
 const string A2A_CARD_PATH = "/.well-known/agent-card.json";
+const string A2A_LEGACY_CARD_PATH = "/.well-known/agent.json";
 
 // A task that shows no progress gets at most this many [WORKING] replies in a row. On the next call the toolkit stops
 // waiting for it, asks the remote agent to cancel it, and sends the new request.
@@ -153,6 +154,10 @@ public isolated class A2aToolKit {
         if agent is a2a:AgentCard {
             card = agent;
         } else {
+            if agent.includes("?") || agent.includes("#") {
+                log:printWarn("The agent URL's query string is not sent when fetching the Agent Card; if the card "
+                        + "needs it, fetch the card yourself and pass it as an a2a:AgentCard", url = agent);
+            }
             a2a:AgentCard|error resolved = a2a:resolveAgentCard(agentBaseUrl(agent), headers,
                     clientConfig = clientConfig);
             if resolved is error {
@@ -709,11 +714,21 @@ isolated function connect(a2a:AgentCard card, string? schemeName, string? secret
     return new (card, clientConfig = clientConfig, headers = headers);
 }
 
-// The agent's base URL. The card URL is accepted too, since gateways and registries often hand that out.
+// The agent's base URL. The card URL is accepted too, since gateways and registries often hand that out, and so is
+// the older `/.well-known/agent.json` path. `a2a:resolveAgentCard` appends the card path to a base URL, so a query
+// string or fragment cannot be sent with the card request and is dropped.
 isolated function agentBaseUrl(string url) returns string {
-    string trimmed = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
-    return trimmed.endsWith(A2A_CARD_PATH) ? trimmed.substring(0, trimmed.length() - A2A_CARD_PATH.length())
-        : trimmed;
+    int? queryAt = url.indexOf("?");
+    int? fragmentAt = url.indexOf("#");
+    int end = int:min(queryAt ?: url.length(), fragmentAt ?: url.length());
+    string path = url.substring(0, end);
+    string trimmed = path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
+    foreach string cardPath in [A2A_CARD_PATH, A2A_LEGACY_CARD_PATH] {
+        if trimmed.endsWith(cardPath) {
+            return trimmed.substring(0, trimmed.length() - cardPath.length());
+        }
+    }
+    return trimmed;
 }
 
 // Turns a name into the part of the tool name after `ask`: `tripPlanner` or "Trip Planner Agent" becomes

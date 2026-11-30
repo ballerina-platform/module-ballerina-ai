@@ -990,7 +990,9 @@ public type A2aToolKitOptions record {|
 ##### 4.3.4.2. Initialization
 
 1. The toolkit obtains the Agent Card. If `agent` is a URL, the card is fetched with `clientConfig` and `headers`. A
-   URL ending in `/.well-known/agent-card.json` is the card's own URL, and the rest of it is the base URL. The card is
+   URL ending in `/.well-known/agent-card.json`, or the older `/.well-known/agent.json`, is the card's own URL, and
+   the rest of it is the base URL. `a2a:resolveAgentCard` takes a base URL, so a query string or fragment in `agent` is
+   not sent with the card request; a warning says so. The card is
    read once. Changes to the remote agent after this point are not seen by the toolkit.
 2. The toolkit determines the security scheme for `secret`. The card's security requirements are alternatives, and
    the schemes inside one are needed together. `secret` is filed under the scheme of the first alternative that names

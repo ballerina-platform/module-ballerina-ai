@@ -854,3 +854,15 @@ function testA2aRepliesShowDataAsJsonAndNameFiles() {
     test:assertEquals(partsText(parts), string `Here is the forecast. {"city":"Kandy", "high":29} `
         + string `[file: "map.png", image/png, at https://files.example.com/map.png] [file: "notes.bin", 3 bytes, not shown]`);
 }
+
+@test:Config {groups: ["a2a"]}
+function testA2aAgentBaseUrlAcceptsCardUrls() {
+    test:assertEquals(agentBaseUrl("https://gw.example.com/agents/planner/"), "https://gw.example.com/agents/planner");
+    test:assertEquals(agentBaseUrl("https://gw.example.com/agents/planner/.well-known/agent-card.json"),
+            "https://gw.example.com/agents/planner");
+    test:assertEquals(agentBaseUrl("https://gw.example.com/a/.well-known/agent.json"), "https://gw.example.com/a",
+            "the older card path");
+    test:assertEquals(agentBaseUrl("https://gw.example.com/a/.well-known/agent-card.json?api-version=2"),
+            "https://gw.example.com/a", "a query string cannot be sent with the card request");
+    test:assertEquals(agentBaseUrl("https://gw.example.com/a?key=1#top"), "https://gw.example.com/a");
+}
