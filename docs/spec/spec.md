@@ -1094,8 +1094,12 @@ The first such call logs a warning.
    `capabilities.streaming`, the client sends one blocking `sendMessage` instead and treats its reply as a stream of
    one event.
 3. If the remote agent rejects the message with `a2a:TaskNotFoundError` and the message carried the conversation's
-   ids, the conversation is forgotten and the request is sent once more as a new conversation, without the rejected
-   ids; a direct reply to that request that has no `contextId` does not bring them back.
+   ids, the conversation is forgotten.
+   * When the request answered a question (the message continued a task), it is not sent again: on its own it would
+     reach the agent as an answer with no question. The result is an `ai:Error` telling the model to send the full
+     request again, including what the answer was about.
+   * Otherwise the request is sent once more as a new conversation, without the rejected ids; a direct reply to that
+     request that has no `contextId` does not bring them back.
 4. If the remote agent replies with a message, the result is the text of its parts joined with a space. The
    conversation keeps its `contextId` and has no open task.
 5. If the remote agent replies with a task, the toolkit reads the stream: the task, then its status updates and

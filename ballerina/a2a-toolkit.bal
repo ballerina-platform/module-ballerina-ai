@@ -324,16 +324,24 @@ public isolated class A2aToolKit {
             message: outbound
         });
         if result is a2a:TaskNotFoundError && (continuation || remoteSessionId is string) {
-            // The remote agent no longer knows the conversation. Its task was rejected, so nothing ran, and the
-            // request is safe to send once more as a new conversation.
+            // The remote agent no longer knows the conversation. Its task was rejected, so nothing ran.
+            self.forget(session);
+            if continuation {
+                // This request answers the agent's question. Sent on its own it would reach the agent as a bare
+                // answer ("yes", "the small one") with no question, so the model restates the whole request instead.
+                log:printWarn("The remote agent no longer knows the task this answer was for; it was not sent",
+                        tool = self.toolName);
+                return error Error(string `the remote agent no longer knows the earlier conversation, so this `
+                    + string `answer was not delivered: on its own it would reach the agent without the question it `
+                    + string `answers. Call ${self.toolName} again with the full request, including what this answer `
+                    + string `was about.`);
+            }
+            // A new request is safe to send once more as a new conversation.
             log:printWarn("The remote agent no longer knows this conversation; starting a new one",
                     tool = self.toolName);
-            self.forget(session);
             result = self.agentClient->sendStreamingMessage({
                 message: {messageId: uuid:createType4AsString(), role: a2a:ROLE_USER, parts: [{text: request}]}
             });
-            continuation = false;
-            asked = ();
             // The rejected context is not the conversation any more, so a direct reply without a context of its own
             // must not bring it back.
             remoteSessionId = ();

@@ -126,6 +126,23 @@ function testA2aAskDoesNotBringBackAConversationTheAgentRejected() returns error
     test:assertEquals(check a2aAsk(toolkit, "hello again", "rejected"), "direct reply");
 }
 
+// An answer to a question is not resent on its own when the agent has forgotten the task: it would reach the agent
+// as a bare answer with no question. The model is told to restate the whole request.
+@test:Config {groups: ["a2a"]}
+function testA2aAskDoesNotResendAnAnswerTheAgentNoLongerHasAQuestionFor() returns error? {
+    A2aToolKit toolkit = check new (a2aFaultCard());
+    toolkit.store("lost-question", {remoteSessionId: "gone-context", taskId: "asked-1",
+        taskState: a2a:TASK_STATE_INPUT_REQUIRED});
+    string|error reply = a2aAsk(toolkit, "the small one", "lost-question");
+    if reply is string {
+        test:assertFail("an answer whose task is gone must not be sent as a new request: " + reply);
+    }
+    test:assertTrue(reply.message().includes("answer was not delivered"), reply.message());
+    test:assertTrue(reply.message().includes("full request"), reply.message());
+    test:assertEquals(toolkit.conversationOf("lost-question"), {}, "the lost conversation is forgotten");
+    test:assertEquals(check a2aAsk(toolkit, "small coffee, please", "lost-question"), "direct reply");
+}
+
 @test:Config {groups: ["a2a"]}
 function testA2aAskReturnsATaskThatFinishedWhileItWasBeingFollowed() returns error? {
     A2aToolKit toolkit = check new (a2aFaultCard());
