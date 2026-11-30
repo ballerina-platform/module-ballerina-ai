@@ -258,7 +258,7 @@ Now the `taskManagerTools` instance can be passed to an AI agent, enabling **sta
 
 #### 2.4.3 Calling Another Agent with `ai:A2aToolKit`
 
-An `ai:A2aToolKit` gives an agent one remote [A2A](https://a2a-protocol.org/latest/specification/) agent as a single tool, `ask<Name>(request)`, the way Google ADK's `AgentTool` and Microsoft Agent Framework's `AsAIFunction` do. It reads the remote agent's Agent Card once, so the tool description says what the remote agent can do. The model only writes the request; the toolkit handles the A2A protocol.
+An `ai:A2aToolKit` gives an agent one remote [A2A](https://a2a-protocol.org/latest/specification/) agent as a single tool, `ask<Name>(request)`, the way Google ADK's `AgentTool` and Microsoft Agent Framework's `as_tool()` (`AsAIFunction()` in .NET) do. It reads the remote agent's Agent Card once, so the tool description says what the remote agent can do. The model only writes the request; the toolkit handles the A2A protocol.
 
 ```ballerina
 final ai:A2aToolKit tripPlanner = check new ("http://localhost:8000");
@@ -282,7 +282,7 @@ final ai:A2aToolKit weather = check new ("https://gateway.example.com/agents/wea
 ```
 
 - `requiresApproval` makes calls to the remote agent wait for human approval, always or when a function of the `request` says so.
-- What the remote agent says about itself is untrusted text. The toolkit flattens it to single lines and tells the model that it is the remote agent's own words and not an instruction. The description is capped. The skills are passed in full, and only a single oversized skill is summarized: its description is cut and only its first two examples are kept, each cut as well. At most 50 skills are listed, in at most 16,384 characters together, so a skill on the Agent Card can be missing from the tool description when the card has more than that.
+- What the remote agent says about itself is untrusted text. The toolkit flattens it to single lines and tells the model that it is the remote agent's own words and not an instruction. The description is capped. The skills are passed in full, and only a single oversized skill is summarized: its description is cut and only its first two examples are kept, each cut as well. At most 50 skills are listed, in at most 2,048 characters together (set `maxSkillsLength` to change it), since the description goes to the model with every request, so a skill on the Agent Card can be missing from the tool description when the card has more than that.
 - A credential sent in `secret`, `clientConfig.auth` or `headers` over plain `http://` to another machine can be read on the network. The toolkit logs a warning when it is created that way. Use `https://` unless the network is trusted; `localhost` and loopback addresses are exempt.
 - Agents that offer the JSON-RPC or the HTTP+JSON binding can be called, and the toolkit uses the one the Agent Card lists first. An agent that offers only gRPC cannot be called.
 

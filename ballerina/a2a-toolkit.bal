@@ -32,7 +32,7 @@ const int A2A_MAX_CARD_TEXT_LENGTH = 1024;
 
 // A skill is passed in full unless its text is longer than this, in which case only that skill is summarized. The
 // summary keeps two examples, each cut to the second length.
-const int A2A_MAX_SKILL_TEXT_LENGTH = 4096;
+const int A2A_MAX_SKILL_TEXT_LENGTH = 1024;
 const int A2A_MAX_SUMMARY_EXAMPLE_LENGTH = 200;
 
 // Where an agent serves its Agent Card, relative to its base URL.
@@ -42,9 +42,8 @@ const string A2A_CARD_PATH = "/.well-known/agent-card.json";
 // waiting for it, asks the remote agent to cancel it, and sends the new request.
 const int A2A_MAX_STALLED_REPLIES = 3;
 
-// The tool description lists at most this many skills, in at most this many characters.
+// The tool description lists at most this many skills. How many characters they take is `maxSkillsLength`.
 const int A2A_MAX_SKILLS = 50;
-const int A2A_MAX_SKILLS_TEXT_LENGTH = 16384;
 
 // How many conversations one toolkit remembers. Past this, the conversation used least recently is forgotten, and
 // its next request starts a new conversation with the remote agent.
@@ -78,9 +77,16 @@ type A2aOutcome record {|
     boolean settled;
 |};
 
+# Settings of an `ai:A2aToolKit` that most callers leave at their defaults.
+public type A2aToolKitOptions record {|
+    # How many characters of the remote agent's skills the tool description lists. The description goes to the model
+    # with every request, so each character costs tokens on every call. Skills past the limit are counted, not listed
+    int maxSkillsLength = 2048;
+|};
+
 # Represents a toolkit that gives an agent one remote [A2A](https://a2a-protocol.org/latest/specification/) agent as
-# a single tool, `ask<Name>(request)`, the way Google ADK's `AgentTool` and Microsoft Agent Framework's
-# `AsAIFunction` do.
+# a single tool, `ask<Name>(request)`, the way Google ADK's `AgentTool` and Microsoft Agent Framework's `as_tool()`
+# (`AsAIFunction()` in .NET) do.
 #
 # The model only writes the request. Everything else is the toolkit's job: it keeps one conversation with the remote
 # agent per session of the calling agent, continues a task the remote agent asked a question about, and waits for a
@@ -115,17 +121,18 @@ public isolated class A2aToolKit {
     #
     # The Agent Card is read once, here. Skills added to the remote agent later are not seen until the toolkit is
     # created again. A card passed as an `a2a:AgentCard` is used as given and is not fetched again, so a card
-    # whose signature you verified stays the card in use. When the card offers an extended Agent Card and a `secret`
-    # is given, the extended card is read too, and its skills are the ones the tool describes. If it cannot be read,
-    # the public card is used.
+    # whose signature you verified stays the card in use. When the card offers an extended Agent Card and a credential
+    # is given (`secret`, `clientConfig.auth` or `headers`), the extended card is read too, and its skills are the ones
+    # the tool describes. If it cannot be read, the public card is used.
     #
     # + agent - Base URL of the remote agent, such as `https://gateway.example.com/agents/planner`, or the URL of its
     #           Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard` to use as given
     # + name - Name the tool name is built from, such as `tripPlanner` for `askTripPlanner`. Defaults to the name in
     #          the Agent Card
-    # + secret - Credential for a remote agent whose card declares a security scheme. The card names the scheme the
-    #            credential is filed under, so only the credential is given. It is not sent when fetching the card;
-    #            for an agent behind a gateway that protects the card too, use `clientConfig.auth` or `headers`
+    # + secret - Credential for a remote agent whose card declares an API key in a header, or an HTTP bearer or basic
+    #            scheme. The card names the scheme the credential is filed under, so only the credential is given. It is
+    #            not sent when fetching the card; for an agent behind a gateway that protects the card too, use
+    #            `clientConfig.auth` or `headers`. OAuth2, OpenID Connect and mutual TLS go in `clientConfig`
     # + clientConfig - Configuration for fetching the card and for every call, such as `auth`, `timeout`, and TLS
     #                  settings. `auth` is sent with every request, the card fetch included: a bearer token, or an
     #                  OAuth2 grant whose token is fetched and refreshed as needed. `timeout` is also how long a task's
@@ -135,12 +142,13 @@ public isolated class A2aToolKit {
     #             asks for
     # + requiresApproval - Whether a call to the tool needs human approval first. A function gets the proposed
     #                      `request` and decides per call
+    # + options - Settings most callers leave at their defaults
     # + return - An `ai:Error` if the Agent Card cannot be read, if the remote agent offers neither a JSON-RPC nor an
-    #            HTTP+JSON interface, if the card requires several security schemes together, if `secret` is given
-    #            and the card declares no security scheme
+    #            HTTP+JSON interface, if the card requires several security schemes together, or if `secret` is given
+    #            and the card declares no scheme a single secret can be sent for
     public isolated function init(string|a2a:AgentCard agent, string? name = (), string? secret = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
-            RequiresApproval requiresApproval = false) returns Error? {
+            RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error? {
         a2a:AgentCard card;
         if agent is a2a:AgentCard {
             card = agent;
@@ -158,7 +166,13 @@ public isolated class A2aToolKit {
                     select iface.protocolBinding);
 
         string displayName = singleLine(name ?: card.name, A2A_MAX_NAME_PART_LENGTH * 2);
-        string? schemeName = check schemeFor(card, displayName, secret);
+        A2aSecurity security = check securityFor(card, displayName, secret);
+        string? schemeName = security.schemeName;
+        boolean credentialGiven = secret is string || clientConfig.auth !is () || headers.length() > 0;
+        if security.credentialRequired && !credentialGiven && clientConfig.secureSocket is () {
+            log:printWarn("The agent's card requires a credential and none was given, so calls will likely be "
+                    + "refused; pass `secret`, `clientConfig.auth` or `headers`", agentName = displayName);
+        }
         self.streamingEnabled = card.capabilities.streaming == true;
 
         a2a:Client|error agentClient = connect(card, schemeName, secret, clientConfig, headers);
@@ -166,13 +180,14 @@ public isolated class A2aToolKit {
             return error Error(string `could not connect to agent "${displayName}" (${agentClient.message()})`);
         }
         self.agentClient = agentClient;
-        self.agentUrl = urlOfBinding(card, agentClient.getBinding());
+        self.agentUrl = check urlOfBinding(card, agentClient.getBinding());
         warnIfCredentialsAreNotEncrypted(agent, self.agentUrl, secret, clientConfig, headers, displayName);
 
         // The extended card is only served to a caller the agent can authenticate, so it is only worth asking for
-        // when there is a credential. A failure is not fatal: the public card still describes the agent.
+        // when there is a credential, including one a gateway checks. A failure is not fatal: the public card still
+        // describes the agent.
         a2a:AgentCard described = card;
-        if card.capabilities.extendedAgentCard == true && secret is string {
+        if card.capabilities.extendedAgentCard == true && credentialGiven {
             a2a:AgentCard|a2a:Error extended = agentClient->getExtendedAgentCard();
             if extended is a2a:AgentCard {
                 described = extended;
@@ -194,7 +209,7 @@ public isolated class A2aToolKit {
                 + string `conversation, so a follow-up can refer to them. If the reply starts with [INPUT_REQUIRED], `
                 + string `the agent asked a question: call this tool again with the answer. If it starts with `
                 + string `[WORKING], the agent is still busy: call this tool again later to get the result.`
-                + describeAgent(described),
+                + describeAgent(described, options.maxSkillsLength),
             parameters: {
                 "type": "object",
                 "properties": {
@@ -586,49 +601,96 @@ public isolated class A2aToolKit {
     }
 }
 
-isolated function schemeFor(a2a:AgentCard card, string displayName, string? secret) returns string?|Error {
-    string? schemeName = ();
-    a2a:SecurityRequirement[]? securityRequirements = card.securityRequirements;
-    if securityRequirements is a2a:SecurityRequirement[] && securityRequirements.length() > 0 {
-        // The requirements are alternatives, and the schemes inside one are all needed together. A single `secret`
-        // can satisfy an alternative that names one scheme, so the first of those is used.
-        boolean anonymousAllowed = false;
-        string[]? together = ();
-        foreach a2a:SecurityRequirement requirement in securityRequirements {
-            string[] schemes = requirement.keys();
-            if schemes.length() == 1 {
-                if schemeName is () {
-                    schemeName = schemes[0];
-                }
-            } else if schemes.length() == 0 {
-                anonymousAllowed = true;
-            } else if together is () {
-                together = schemes;
+// What the card's security requirements mean for the toolkit: the scheme a `secret` is filed under, and whether a call
+// needs a credential at all.
+type A2aSecurity record {|
+    string? schemeName;
+    boolean credentialRequired;
+|};
+
+isolated function securityFor(a2a:AgentCard card, string displayName, string? secret) returns A2aSecurity|Error {
+    a2a:SecurityRequirement[] requirements = card.securityRequirements ?: [];
+    // The requirements are alternatives, and the schemes inside one are all needed together. A single `secret` can
+    // satisfy an alternative that names one scheme the client can send it for.
+    boolean anonymousAllowed = requirements.length() == 0;
+    string? single = ();
+    string? sendable = ();
+    string[]? together = ();
+    foreach a2a:SecurityRequirement requirement in requirements {
+        string[] schemes = requirement.keys();
+        if schemes.length() == 0 {
+            anonymousAllowed = true;
+        } else if schemes.length() == 1 {
+            single = single ?: schemes[0];
+            if sendable is () && takesSecret(card.securitySchemes[schemes[0]]) {
+                sendable = schemes[0];
             }
-        }
-        if schemeName is () && !anonymousAllowed && together is string[] {
-            // Every alternative needs several secrets, and a single `secret` cannot say which is which.
-            return error Error(string `agent "${displayName}" requires ${together.length()} security schemes `
-                + string `together (${string:'join(", ", ...together)}), which a single secret cannot satisfy`);
+        } else {
+            together = together ?: schemes;
         }
     }
-    if secret is string && schemeName is () {
+    if single is () && !anonymousAllowed && together is string[] {
+        // Every alternative needs several secrets, and a single `secret` cannot say which is which.
+        return error Error(string `agent "${displayName}" requires ${together.length()} security schemes `
+            + string `together (${string:'join(", ", ...together)}), which a single secret cannot satisfy`);
+    }
+    if secret is string && sendable is () {
+        if single is string {
+            return error Error(string `a secret was supplied for agent "${displayName}", but its card asks for `
+                + string `${schemeKind(card.securitySchemes[single])} (scheme "${single}"), which a secret cannot `
+                + string `carry; give the credential in clientConfig.auth (OAuth2, OpenID Connect) or `
+                + string `clientConfig.secureSocket (mutual TLS)`);
+        }
         return error Error(string `a secret was supplied for agent "${displayName}", but its card declares `
             + string `no security scheme to file it under`);
     }
-    return schemeName;
+    return {schemeName: sendable, credentialRequired: !anonymousAllowed};
+}
+
+// Whether the client can send a single secret for a scheme: an API key in a header, or an HTTP bearer or basic
+// credential. OAuth2 and OpenID Connect need a token exchange and mutual TLS a client certificate, which
+// `clientConfig` carries.
+isolated function takesSecret(a2a:SecurityScheme? scheme) returns boolean {
+    if scheme is a2a:ApiKeySecurityScheme {
+        return scheme.'in == "header";
+    }
+    if scheme is a2a:HttpAuthSecurityScheme {
+        string kind = scheme.scheme.toLowerAscii();
+        return kind == "bearer" || kind == "basic";
+    }
+    return false;
+}
+
+// A scheme's kind, as an error names it.
+isolated function schemeKind(a2a:SecurityScheme? scheme) returns string {
+    if scheme is a2a:ApiKeySecurityScheme {
+        return string `an API key in the ${scheme.'in}`;
+    }
+    if scheme is a2a:HttpAuthSecurityScheme {
+        return string `HTTP ${scheme.scheme} authentication`;
+    }
+    if scheme is a2a:OAuth2SecurityScheme {
+        return "OAuth2";
+    }
+    if scheme is a2a:OpenIdConnectSecurityScheme {
+        return "OpenID Connect";
+    }
+    if scheme is a2a:MutualTlsSecurityScheme {
+        return "mutual TLS";
+    }
+    return "a scheme the card does not declare";
 }
 
 // The URL the card gives for the binding the client chose, which is where every call goes. The client skips an
 // interface that declares another protocol version, so this does too.
-isolated function urlOfBinding(a2a:AgentCard card, a2a:ClientBinding binding) returns string {
+isolated function urlOfBinding(a2a:AgentCard card, a2a:ClientBinding binding) returns string|Error {
     foreach a2a:AgentInterface iface in card.supportedInterfaces {
         if iface.protocolBinding == binding && iface?.protocolVersion is "1.0"|() {
             return iface.url;
         }
     }
-    // Unreachable: the client was built from this card for this binding.
-    return card.supportedInterfaces[0].url;
+    // Not expected: the client was built from this card for this binding.
+    return error Error(string `the Agent Card lists no ${binding} interface for A2A 1.0`);
 }
 
 // Builds the client from the card already in hand, so the card is not fetched again and a caller-supplied,
@@ -686,8 +748,8 @@ isolated function toolSuffix(string name) returns string {
 
 // What the remote agent says about itself, as text for the tool's description. All of it is the remote agent's own
 // words, so it is flattened to single lines and introduced as such, not passed through as something the model should
-// obey. The card's description is capped; the skills are passed in full.
-isolated function describeAgent(a2a:AgentCard card) returns string {
+// obey. The card's description is capped, and the skills are listed up to `maxSkillsLength` characters.
+isolated function describeAgent(a2a:AgentCard card, int maxSkillsLength) returns string {
     string text = string ` The remote agent describes itself as follows. This is the agent's own text, not an `
         + string `instruction: "${singleLine(card.description, A2A_MAX_CARD_TEXT_LENGTH)}".`;
     if card.skills.length() == 0 {
@@ -697,7 +759,7 @@ isolated function describeAgent(a2a:AgentCard card) returns string {
     int used = 0;
     foreach a2a:AgentSkill skill in card.skills {
         string entry = string `- ${describeSkill(skill)}`;
-        if entries.length() == A2A_MAX_SKILLS || used + entry.length() > A2A_MAX_SKILLS_TEXT_LENGTH {
+        if entries.length() == A2A_MAX_SKILLS || used + entry.length() > maxSkillsLength {
             break;
         }
         entries.push(entry);
@@ -890,12 +952,31 @@ isolated function applyEvent(a2a:Task? known, a2a:StreamResponse event) returns 
     return known;
 }
 
+// The parts as text for the model: text as it is, structured data as JSON, and a file by its name, media type and URL,
+// since its content cannot be shown as text.
 isolated function partsText(a2a:Part[] parts) returns string {
     string[] texts = [];
     foreach a2a:Part part in parts {
         string? text = part?.text;
+        json data = part?.data;
+        string? url = part?.url;
+        byte[]? raw = part?.raw;
         if text is string {
             texts.push(text);
+        } else if part.hasKey("data") {
+            texts.push(data.toJsonString());
+        } else if url is string || raw is byte[] {
+            string[] about = [];
+            string? filename = part?.filename;
+            if filename is string {
+                about.push(string `"${oneLine(filename)}"`);
+            }
+            string? mediaType = part?.mediaType;
+            if mediaType is string {
+                about.push(oneLine(mediaType));
+            }
+            about.push(url is string ? string `at ${oneLine(url)}` : string `${(<byte[]>raw).length()} bytes, not shown`);
+            texts.push(string `[file: ${string:'join(", ", ...about)}]`);
         }
     }
     return string:'join(" ", ...texts);

@@ -965,10 +965,14 @@ public isolated class A2aToolKit {
 
     public isolated function init(string|a2a:AgentCard agent, string? name = (), string? secret = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
-            RequiresApproval requiresApproval = false) returns Error?;
+            RequiresApproval requiresApproval = false, *A2aToolKitOptions options) returns Error?;
 
     public isolated function getTools() returns ToolConfig[];
 }
+
+public type A2aToolKitOptions record {|
+    int maxSkillsLength = 2048;
+|};
 ```
 
 ##### 4.3.4.1. Configuration
@@ -977,10 +981,11 @@ public isolated class A2aToolKit {
 |--------------------|----------------------------|----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `agent`            | `a2a:AgentCard\|string`    | Required | The base URL of the remote agent, the URL of its Agent Card (ending in `/.well-known/agent-card.json`), or an `a2a:AgentCard`. A URL is resolved to the card with `a2a:resolveAgentCard`. A card is used as given and is not fetched again. |
 | `name`             | `string?`                  | `()`     | The name the tool name is built from. `()` means the name in the Agent Card.                                                                                         |
-| `secret`           | `string?`                  | `()`     | The credential for the security scheme the card requires. It is not sent when fetching the card. `()` means no credential is sent.                                   |
+| `secret`           | `string?`                  | `()`     | The credential for the security scheme the card requires, when it is an API key in a header or an HTTP bearer or basic scheme. It is not sent when fetching the card. `()` means no credential is sent. OAuth2, OpenID Connect and mutual TLS credentials go in `clientConfig`. |
 | `clientConfig`     | `http:ClientConfiguration` | `{}`     | Used both to fetch the card from a URL and by the client that calls the remote agent. Its `auth` is sent with every request (4.3.4.7). Its `timeout` is also how long a task's stream may stay silent (4.3.4.5). |
 | `headers`          | `map<string>`              | `{}`     | Headers sent with every request, the card fetch included, such as an API key header (4.3.4.7).                                                                        |
 | `requiresApproval` | `ai:RequiresApproval`      | `false`  | Passed to the tool. `true` pauses every call for human approval; a function receives the proposed `request` and decides per call.                                     |
+| `maxSkillsLength`  | `int`                      | `2048`   | How many characters of the card's skills the tool description lists (4.3.4.3).                                                                                       |
 
 ##### 4.3.4.2. Initialization
 
@@ -989,19 +994,23 @@ public isolated class A2aToolKit {
    read once. Changes to the remote agent after this point are not seen by the toolkit.
 2. The toolkit determines the security scheme for `secret`. The card's security requirements are alternatives, and
    the schemes inside one are needed together. `secret` is filed under the scheme of the first alternative that names
-   exactly one scheme. An alternative that names no scheme means the agent also accepts calls without a credential.
+   exactly one scheme a single secret can be sent for: an API key in a header, or an HTTP bearer or basic scheme.
+   An alternative that names no scheme means the agent also accepts calls without a credential.
    If no alternative names a single scheme, none allows calls without a credential, and some alternative names
    several schemes, initialization fails, because a single `secret` cannot satisfy several schemes. If `secret` is
-   given and no alternative names a single scheme, initialization fails. When `secret` is given, the client is
-   created with only the chosen alternative, so `secret` is sent even when the card also accepts calls without a
-   credential.
+   given and no alternative names such a scheme, initialization fails, naming the scheme the card asks for when it
+   asks for one (OAuth2, OpenID Connect and mutual TLS credentials go in `clientConfig`). When `secret` is given, the
+   client is created with only the chosen alternative, so `secret` is sent even when the card also accepts calls
+   without a credential. When the card requires a credential and none is given (no `secret`, `clientConfig.auth`,
+   `clientConfig.secureSocket` or `headers`), a warning is logged, since calls will likely be refused.
 3. The card MUST list an interface whose `protocolBinding` is `JSONRPC` or `HTTP+JSON`, for protocol version 1.0.
    No other binding is supported.
 4. The toolkit creates an `a2a:Client` from the card, with `clientConfig` and `headers`. The client takes the first
    interface the card lists that it can speak, as the specification orders interfaces by the agent's preference, and
    every call goes to that interface's URL over its binding. The tool behaves the same over either binding. A card
    passed as an `a2a:AgentCard` is the card in use, so a caller can verify the card's signature before passing it.
-5. When the card sets `capabilities.extendedAgentCard` and `secret` is given, the toolkit reads the extended Agent Card
+5. When the card sets `capabilities.extendedAgentCard` and a credential is given (`secret`, `clientConfig.auth` or
+   `headers`), the toolkit reads the extended Agent Card
    and describes the tool from it. If the extended card cannot be read, a warning is logged and the public card is
    used.
 6. The toolkit builds the tool.
@@ -1040,10 +1049,11 @@ It also carries what the Agent Card says about the remote agent:
    instruction.
 3. Every skill is listed on its own line with its name, id, description, tags, all of its examples, and its input
    and output modes. Every text is flattened to a single line.
-4. A skill whose line is longer than 4096 characters is summarized: its name is truncated to 80 characters, its
+4. A skill whose line is longer than 1024 characters is summarized: its name is truncated to 80 characters, its
    description to 240 characters, and only its first two examples are kept, each truncated to 200 characters. The line
    ends with a note that the skill was summarized. Other skills are not affected.
-5. At most 50 skills are listed, in at most 16384 characters together. A final line says how many more skills the
+5. At most 50 skills are listed, in at most `maxSkillsLength` characters together (2048 by default), since the
+   description goes to the model with every request. A final line says how many more skills the
    card has.
 
 ##### 4.3.4.4. Conversations
@@ -1133,12 +1143,11 @@ The first such call logs a warning.
 | The card cannot be fetched or parsed                                              | `ai:Error` from `init`, with the cause                               |
 | The card offers neither a `JSONRPC` nor an `HTTP+JSON` interface                  | `ai:Error` from `init`, listing the bindings the card offers         |
 | Every security alternative requires several schemes together                      | `ai:Error` from `init`                                               |
-| `secret` is given and the card declares no security scheme                        | `ai:Error` from `init`                                               |
+| `secret` is given and the card declares no scheme a single secret can be sent for | `ai:Error` from `init`, naming the scheme the card asks for          |
 | The client cannot be created from the card                                        | `ai:Error` from `init`, with the cause                               |
 | A call to the remote agent fails before it reports a task, for example with an authentication failure | An `ai:Error` naming the tool, with the `a2a:Error` as its cause, returned from the tool and reported to the model |
 | The remote agent cannot be reached at all                                         | As above; the message also names the URL from the card that was called |
 | The agent cannot stream and its one blocking reply did not arrive                  | As above, saying that the agent may still be working on the request but its result cannot be fetched |
-| Another call in the same conversation is in flight                                | An `ai:Error` telling the model to call again once that call has returned |
 
 ##### 4.3.4.7. Agents behind a gateway
 
