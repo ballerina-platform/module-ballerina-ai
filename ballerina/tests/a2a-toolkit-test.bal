@@ -56,10 +56,8 @@ isolated function a2aOnlyTool(A2aToolKit toolkit) returns ToolConfig {
 // Calls the tool the way an agent does: the agent supplies the `ai:Context` of the run, carrying its session id, and
 // the model supplies `request`.
 isolated function a2aAsk(A2aToolKit toolkit, string request, string? session = ()) returns string|error {
-    Context context = new;
-    if session is string {
-        context.setSessionId(session);
-    }
+    Context caller = new;
+    Context context = session is string ? caller.forRun(session) : caller;
     isolated function (Context, string) returns string|error ask =
         <isolated function (Context, string) returns string|error>a2aOnlyTool(toolkit).caller;
     return ask(context, request);

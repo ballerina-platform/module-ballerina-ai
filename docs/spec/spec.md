@@ -1049,7 +1049,7 @@ It also carries what the Agent Card says about the remote agent:
 ##### 4.3.4.4. Conversations
 
 The toolkit keeps one conversation with the remote agent for each session of the calling agent. The session is read
-from the `ai:Context` the agent passes to the tool (`Context.getSessionId()`, see [Section 4.5](#45-context)), and is the agent's default
+from the `ai:Context` the agent passes to the tool, which carries the session ID of its run (see [Section 4.5](#45-context)), and is the agent's default
 session when there is none. A conversation records the A2A `contextId` and the last task with the state it was last
 seen in. The model never sees a task id or a context id.
 
@@ -1272,7 +1272,6 @@ public isolated class Context {
     public isolated function getAccessToken(string toolName) returns string|error;
     public isolated function getWithType(string key, typedesc<ContextEntry> targetType = <>) returns targetType|Error;
     public isolated function remove(string key);
-    public isolated function getSessionId() returns string?;
 }
 ```
 
@@ -1283,10 +1282,9 @@ public isolated class Context {
   different type.
 * `getAccessToken` returns the access token obtained for the given tool (see [Section 4.4](#44-tool-authorization)),
   or an error when there is none.
-* `getSessionId` returns the session ID of the agent run the context is used in, as passed to `run`. The agent sets it
-  when a run starts or resumes, so a tool can keep per-session state apart. It is `()` for a context that is not used
-  by an agent run. A context shared by concurrent runs of different sessions holds the session ID of the run that
-  started last.
+* A run does not change the context it is given. It works on a context of its own that reads and writes the given
+  context's entries and tool tokens and also carries the run's session ID, so runs of different sessions can share one
+  context at the same time.
 
 ```ballerina
 @ai:AgentTool

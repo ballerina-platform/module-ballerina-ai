@@ -27,25 +27,39 @@ public type ContextEntry Cloneable|isolated object {};
 public isolated class Context {
     private final map<ContextEntry> entries = {};
     private final map<string> toolAccessToken = {};
+    // Set only on the context of one agent run (see `forRun`): the context the run was given, whose entries and tool
+    // tokens the run reads and writes. Only the session ID is the run's own.
+    private Context? shared = ();
     private string? sessionId = ();
 
-    # Returns the ID of the session the agent is running in, as passed to `ai:Agent.run`. Tools use it to keep
-    # per-conversation state apart, such as the conversation an `ai:A2aToolKit` holds with a remote agent.
-    #
-    # The run sets the session ID on the context it is given, so a `Context` must not be shared by runs that execute
-    # at the same time with different session IDs; give each run its own.
-    #
-    # + return - The session ID, or `()` when the context is not used by an agent run
-    public isolated function getSessionId() returns string? {
+    // The ID of the session the agent is running in, as passed to `ai:Agent.run`, or `()` outside a run. Tools in
+    // this module use it to keep per-conversation state apart, such as the conversation an `ai:A2aToolKit` holds with
+    // a remote agent.
+    isolated function getSessionId() returns string? {
         lock {
             return self.sessionId;
         }
     }
 
-    // Set by the agent when a run starts or resumes, so tools called in that run can read it.
-    isolated function setSessionId(string sessionId) {
+    // A context for one agent run. It reads and writes this context's entries and tool tokens and carries the run's
+    // session ID, so the caller's context is never changed: runs that share it at the same time keep their session IDs
+    // apart.
+    isolated function forRun(string sessionId) returns Context {
+        Context run = new;
+        run.attach(self.sharedContext() ?: self, sessionId);
+        return run;
+    }
+
+    private isolated function attach(Context shared, string sessionId) {
         lock {
+            self.shared = shared;
             self.sessionId = sessionId;
+        }
+    }
+
+    private isolated function sharedContext() returns Context? {
+        lock {
+            return self.shared;
         }
     }
 
@@ -54,6 +68,11 @@ public isolated class Context {
     # + key - Represents the entry key
     # + value - Represents the entry value
     public isolated function set(string key, ContextEntry value) {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            shared.set(key, value);
+            return;
+        }
         if value is Cloneable {
             lock {
                 self.entries[key] = value.clone();
@@ -70,6 +89,10 @@ public isolated class Context {
     # + key - The key identifying the entry
     # + return - The value associated with the key
     public isolated function get(string key) returns ContextEntry {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            return shared.get(key);
+        }
         lock {
             Cloneable|isolated object {} value = self.entries.get(key);
             if value is Cloneable {
@@ -84,6 +107,10 @@ public isolated class Context {
     # + key - The key to check
     # + return - `true` if the entry exists, otherwise `false`
     public isolated function hasKey(string key) returns boolean {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            return shared.hasKey(key);
+        }
         lock {
             return self.entries.hasKey(key);
         }
@@ -93,6 +120,10 @@ public isolated class Context {
     #
     # + return - An array of all entry keys
     public isolated function keys() returns string[] {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            return shared.keys();
+        }
         lock {
             return self.entries.keys().clone();
         }
@@ -103,6 +134,11 @@ public isolated class Context {
     # + toolName - The name of the tool
     # + accessToken - The access token to be stored for the tool
     isolated function setAccessToken(string toolName, string accessToken) {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            shared.setAccessToken(toolName, accessToken);
+            return;
+        }
         lock {
             self.toolAccessToken[toolName] = accessToken;
         }
@@ -113,6 +149,10 @@ public isolated class Context {
     # + toolName - The name of the tool
     # + return - The access token associated with the tool
     public isolated function getAccessToken(string toolName) returns string|error {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            return shared.getAccessToken(toolName);
+        }
         lock {
             if (self.toolAccessToken.hasKey(toolName)) {
                 return self.toolAccessToken.get(toolName);
@@ -134,6 +174,10 @@ public isolated class Context {
     // Reads an entry under the lock and clones it when it is `Cloneable`, as `get` does.
     // Used by the native implementation of `getWithType`.
     isolated function getEntry(string key) returns ContextEntry|Error {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            return shared.getEntry(key);
+        }
         lock {
             if !self.entries.hasKey(key) {
                 return error Error(string `no member found for key: ${key}`);
@@ -150,6 +194,11 @@ public isolated class Context {
     #
     # + key - The key identifying the entry to remove
     public isolated function remove(string key) {
+        Context? shared = self.sharedContext();
+        if shared is Context {
+            shared.remove(key);
+            return;
+        }
         lock {
             ContextEntry|error err = trap self.entries.remove(key);
             if err is error {

@@ -76,6 +76,32 @@ isolated function testContextGetWithTypeErrors() {
 isolated function testContextSessionIdIsUnsetOutsideAnAgentRun() {
     Context ctx = new;
     test:assertEquals(ctx.getSessionId(), ());
-    ctx.setSessionId("session-1");
-    test:assertEquals(ctx.getSessionId(), "session-1");
+    Context run = ctx.forRun("session-1");
+    test:assertEquals(run.getSessionId(), "session-1");
+    test:assertEquals(ctx.getSessionId(), (), "a run does not change the context it was given");
+}
+
+// Two runs given one context at the same time: each sees its own session ID, and both read and write the caller's
+// entries, so an answer meant for one user's conversation cannot be filed under the other's.
+@test:Config
+isolated function testRunsSharingAContextKeepTheirOwnSessionIds() returns error? {
+    Context ctx = new;
+    ctx.set("tenant", "acme");
+    Context alice = ctx.forRun("alice");
+    Context bob = ctx.forRun("bob");
+    test:assertEquals(alice.getSessionId(), "alice");
+    test:assertEquals(bob.getSessionId(), "bob");
+    test:assertEquals(alice.get("tenant"), "acme", "a run reads the caller's entries");
+    string tenant = check bob.getWithType("tenant");
+    test:assertEquals(tenant, "acme", "getWithType reads through to the caller's entries");
+    bob.set("seenBy", "bob");
+    test:assertEquals(ctx.get("seenBy"), "bob", "a run writes to the caller's entries");
+    test:assertTrue(alice.hasKey("seenBy"));
+    ctx.setAccessToken("tool", "token-1");
+    test:assertEquals(check alice.getAccessToken("tool"), "token-1", "a run reads the caller's tool tokens");
+    Context nested = alice.forRun("carol");
+    test:assertEquals(nested.getSessionId(), "carol");
+    test:assertEquals(nested.get("tenant"), "acme", "a run's run reads the original context");
+    alice.remove("seenBy");
+    test:assertFalse(ctx.hasKey("seenBy"));
 }
