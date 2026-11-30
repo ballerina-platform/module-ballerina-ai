@@ -754,7 +754,9 @@ public isolated class A2aToolKit {
     private isolated function update(string session, A2aChange change) {
         A2aChange & readonly applied = change.cloneReadOnly();
         lock {
-            A2aConversation conversation = (self.conversations[session] ?: {}).clone();
+            // A stored conversation is read-only, and so is its clone, so the change is made on a copy of its fields.
+            A2aConversation & readonly current = self.conversations[session] ?: {};
+            A2aConversation conversation = {...current};
             string? remoteSessionId = applied.remoteSessionId;
             if remoteSessionId is string {
                 conversation.remoteSessionId = remoteSessionId;
