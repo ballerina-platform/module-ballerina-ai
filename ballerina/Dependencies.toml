@@ -33,7 +33,7 @@ modules = [
 [[package]]
 org = "ballerina"
 name = "ai"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
 	{org = "ballerina", name = "a2a"},
 	{org = "ballerina", name = "cache"},
