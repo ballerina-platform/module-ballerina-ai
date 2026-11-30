@@ -963,7 +963,7 @@ public type A2aBaseToolKit distinct isolated object {
 public isolated class A2aToolKit {
     *A2aBaseToolKit;
 
-    public isolated function init(a2a:AgentCard|string agent, string? name = (), string? secret = (),
+    public isolated function init(string|a2a:AgentCard agent, string? name = (), string? secret = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false) returns Error?;
 

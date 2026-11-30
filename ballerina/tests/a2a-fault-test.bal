@@ -117,11 +117,11 @@ function testA2aAskSaysWhenTheAgentDidNotConfirmTheCancellation() returns error?
 @test:Config {groups: ["a2a"]}
 function testA2aAskDoesNotBringBackAConversationTheAgentRejected() returns error? {
     A2aToolKit toolkit = check new (a2aFaultCard());
-    toolkit.store("rejected", {contextId: "gone-context"});
+    toolkit.store("rejected", {remoteSessionId: "gone-context"});
     // The agent rejects the conversation, the request is sent again as a new one, and the agent answers directly
     // with no context of its own.
     test:assertEquals(check a2aAsk(toolkit, "hello", "rejected"), "direct reply");
-    test:assertEquals(toolkit.conversationOf("rejected")?.contextId, (),
+    test:assertEquals(toolkit.conversationOf("rejected")?.remoteSessionId, (),
             "the rejected conversation is not stored again");
     test:assertEquals(check a2aAsk(toolkit, "hello again", "rejected"), "direct reply");
 }

@@ -59,7 +59,7 @@ public type A2aBaseToolKit distinct isolated object {
 // Where one conversation with the remote agent stands: the A2A context it runs in, and the last task in it with the
 // state that task was last seen in.
 type A2aConversation record {|
-    string contextId?;
+    string remoteSessionId?;
     string taskId?;
     a2a:TaskState taskState?;
     // For a task still running: how many [WORKING] replies in a row found it showing no progress, and what it
@@ -105,7 +105,7 @@ public isolated class A2aToolKit {
     // agent's internal address is the usual cause.
     private final string agentUrl;
     // Whether the card says the agent can stream. When it cannot, a call is one blocking request.
-    private final boolean streams;
+    private final boolean streamingEnabled;
     private final map<A2aConversation & readonly> conversations = {};
     private boolean warnedSharedSession = false;
     // Session ids, least recently used first, to forget the oldest conversation once there are too many.
@@ -138,7 +138,7 @@ public isolated class A2aToolKit {
     # + return - An `ai:Error` if the Agent Card cannot be read, if the remote agent offers neither a JSON-RPC nor an
     #            HTTP+JSON interface, if the card requires several security schemes together, if `secret` is given
     #            and the card declares no security scheme
-    public isolated function init(a2a:AgentCard|string agent, string? name = (), string? secret = (),
+    public isolated function init(string|a2a:AgentCard agent, string? name = (), string? secret = (),
             http:ClientConfiguration clientConfig = {}, map<string> headers = {},
             RequiresApproval requiresApproval = false) returns Error? {
         a2a:AgentCard card;
@@ -159,7 +159,7 @@ public isolated class A2aToolKit {
 
         string displayName = singleLine(name ?: card.name, A2A_MAX_NAME_PART_LENGTH * 2);
         string? schemeName = check schemeFor(card, displayName, secret);
-        self.streams = card.capabilities.streaming == true;
+        self.streamingEnabled = card.capabilities.streaming == true;
 
         a2a:Client|error agentClient = connect(card, schemeName, secret, clientConfig, headers);
         if agentClient is error {
@@ -258,8 +258,8 @@ public isolated class A2aToolKit {
                     }
                     // Still running and showing no progress: stop waiting for it, and send the new request.
                     boolean cancelled = self.abandon(outcome.task);
-                    string? keptContext = outcome.task?.contextId ?: conversation?.contextId;
-                    conversation = keptContext is string ? {contextId: keptContext} : {};
+                    string? keptSession = outcome.task?.contextId ?: conversation?.remoteSessionId;
+                    conversation = keptSession is string ? {remoteSessionId: keptSession} : {};
                     self.store(session, conversation);
                     earlier = abandonNotice(cancelled);
                 } else {
@@ -297,9 +297,9 @@ public isolated class A2aToolKit {
     // Sends the request in the conversation and returns what the model reads.
     private isolated function send(string session, A2aConversation conversation, string request) returns string|error {
         a2a:Message outbound = {messageId: uuid:createType4AsString(), role: a2a:ROLE_USER, parts: [{text: request}]};
-        string? contextId = conversation?.contextId;
-        if contextId is string {
-            outbound.contextId = contextId;
+        string? remoteSessionId = conversation?.remoteSessionId;
+        if remoteSessionId is string {
+            outbound.contextId = remoteSessionId;
         }
         string? lastTaskId = conversation?.taskId;
         a2a:TaskState? lastState = conversation?.taskState;
@@ -323,7 +323,7 @@ public isolated class A2aToolKit {
         stream<a2a:StreamResponse, a2a:Error?>|a2a:Error result = self.agentClient->sendStreamingMessage({
             message: outbound
         });
-        if result is a2a:TaskNotFoundError && (continuation || contextId is string) {
+        if result is a2a:TaskNotFoundError && (continuation || remoteSessionId is string) {
             // The remote agent no longer knows the conversation. Its task was rejected, so nothing ran, and the
             // request is safe to send once more as a new conversation.
             log:printWarn("The remote agent no longer knows this conversation; starting a new one",
@@ -336,7 +336,7 @@ public isolated class A2aToolKit {
             asked = ();
             // The rejected context is not the conversation any more, so a direct reply without a context of its own
             // must not bring it back.
-            contextId = ();
+            remoteSessionId = ();
         }
         if result is a2a:Error {
             return self.failed(result);
@@ -352,8 +352,8 @@ public isolated class A2aToolKit {
         // A direct reply ends whatever task this conversation had, but keeps its context. Both arms are open records,
         // so the compiler cannot narrow `outcome` after the check above.
         a2a:Message reply = <a2a:Message>outcome;
-        string? replyContextId = reply?.contextId ?: contextId;
-        self.store(session, replyContextId is string ? {contextId: replyContextId} : {});
+        string? replySessionId = reply?.contextId ?: remoteSessionId;
+        self.store(session, replySessionId is string ? {remoteSessionId: replySessionId} : {});
         return partsText(reply.parts);
     }
 
@@ -366,7 +366,7 @@ public isolated class A2aToolKit {
     // A failed send. When the agent cannot stream, the call was one blocking request: if no reply came back, the agent
     // may still be working on it, but no task id was received, so its result cannot be fetched later.
     private isolated function failed(a2a:Error err) returns Error {
-        if !self.streams && isTransportFailure(err) {
+        if !self.streamingEnabled && isTransportFailure(err) {
             return error Error(string `agent call "${self.toolName}" got no reply: ${self.describe(err)}. This `
                 + string `agent cannot stream, so the call waited for one reply. The agent may still be working on `
                 + string `the request, but its result cannot be fetched; sending the request again starts it over.`,
@@ -532,7 +532,7 @@ public isolated class A2aToolKit {
     private isolated function remember(string session, A2aOutcome outcome, int stalledReplies = 1) {
         a2a:Task task = outcome.task;
         A2aConversation earlier = self.conversationOf(session);
-        string? contextId = task?.contextId ?: earlier?.contextId;
+        string? remoteSessionId = task?.contextId ?: earlier?.remoteSessionId;
         A2aConversation conversation = {taskId: task.id,
             taskState: outcome.settled ? task.status.state : a2a:TASK_STATE_WORKING};
         if !outcome.settled {
@@ -547,8 +547,8 @@ public isolated class A2aToolKit {
                 || task.status.state == a2a:TASK_STATE_AUTH_REQUIRED {
             conversation.interrupted = task.status;
         }
-        if contextId is string {
-            conversation.contextId = contextId;
+        if remoteSessionId is string {
+            conversation.remoteSessionId = remoteSessionId;
         }
         self.store(session, conversation);
     }
@@ -755,7 +755,7 @@ isolated function singleLine(string text, int maxLength) returns string {
 // A credential sent over plain HTTP to another machine can be read on the network. That is left to the caller, since an
 // internal network may be trusted, but it is said once, when the toolkit is created. The card is fetched from `agent`
 // and every call goes to the card's interface, so both addresses are checked.
-isolated function warnIfCredentialsAreNotEncrypted(a2a:AgentCard|string agent, string interfaceUrl, string? secret,
+isolated function warnIfCredentialsAreNotEncrypted(string|a2a:AgentCard agent, string interfaceUrl, string? secret,
         http:ClientConfiguration clientConfig, map<string> headers, string displayName) {
     if secret is () && headers.length() == 0 && clientConfig.auth is () {
         return;

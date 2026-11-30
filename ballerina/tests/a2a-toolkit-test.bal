@@ -336,7 +336,7 @@ function testA2aAskKeepsTheConversationAndPointsAtTheLastTask() returns error? {
     A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
     _ = check a2aAsk(toolkit, "echo first");
     A2aConversation afterFirst = toolkit.conversationOf(DEFAULT_SESSION_ID);
-    string contextId = afterFirst?.contextId ?: "";
+    string contextId = afterFirst?.remoteSessionId ?: "";
     string firstTaskId = afterFirst?.taskId ?: "";
     test:assertNotEquals(contextId, "", "the remote agent's context is remembered");
 
@@ -352,7 +352,7 @@ function testA2aAskKeepsSessionsApart() returns error? {
 
     // Bob has his own conversation: his request is not taken as Alice's answer.
     test:assertEquals(check a2aAsk(toolkit, "hello from bob", "bob"), "direct: hello from bob");
-    test:assertNotEquals(toolkit.conversationOf("alice")?.contextId, toolkit.conversationOf("bob")?.contextId);
+    test:assertNotEquals(toolkit.conversationOf("alice")?.remoteSessionId, toolkit.conversationOf("bob")?.remoteSessionId);
 
     // Alice's task is still open for her answer.
     test:assertEquals(check a2aAsk(toolkit, "the blue one", "alice"), "the blue one");
@@ -425,7 +425,7 @@ function testA2aAskStartsOverWhenTheRunningTaskIsGone() returns error? {
 @test:Config {groups: ["a2a"]}
 function testA2aAskKeepsTheConversationWhenTheRunningTaskCannotBeReached() returns error? {
     A2aToolKit toolkit = check new (a2aCard("Unreachable"));
-    toolkit.store(DEFAULT_SESSION_ID, {contextId: "ctx-1", taskId: "task-1", taskState: a2a:TASK_STATE_WORKING});
+    toolkit.store(DEFAULT_SESSION_ID, {remoteSessionId: "ctx-1", taskId: "task-1", taskState: a2a:TASK_STATE_WORKING});
     string|error reply = a2aAsk(toolkit, "echo are you there?");
     if reply is string {
         test:assertFail("expected an error: nothing listens at the card's address");
@@ -433,7 +433,7 @@ function testA2aAskKeepsTheConversationWhenTheRunningTaskCannotBeReached() retur
     test:assertTrue(reply.message().includes("earlier request"), reply.message());
     // The task may still be running, so the conversation is not dropped.
     test:assertEquals(toolkit.conversationOf(DEFAULT_SESSION_ID),
-            {contextId: "ctx-1", taskId: "task-1", taskState: a2a:TASK_STATE_WORKING});
+            {remoteSessionId: "ctx-1", taskId: "task-1", taskState: a2a:TASK_STATE_WORKING});
 }
 
 @test:Config {groups: ["a2a"]}
@@ -450,11 +450,11 @@ function testA2aAskOverAnUnreachableAgentIsAnError() returns error? {
 function testA2aToolKitForgetsTheLeastRecentlyUsedConversation() returns error? {
     A2aToolKit toolkit = check new (a2aCard("Busy"));
     foreach int i in 0 ..< A2A_MAX_CONVERSATIONS + 1 {
-        toolkit.store(string `session-${i}`, {contextId: string `context-${i}`});
+        toolkit.store(string `session-${i}`, {remoteSessionId: string `context-${i}`});
     }
     test:assertEquals(toolkit.conversationOf("session-0"), {}, "the oldest conversation is forgotten");
     test:assertEquals(toolkit.conversationOf(string `session-${A2A_MAX_CONVERSATIONS}`),
-            {contextId: string `context-${A2A_MAX_CONVERSATIONS}`});
+            {remoteSessionId: string `context-${A2A_MAX_CONVERSATIONS}`});
 }
 
 // ---- through an agent ------------------------------------------------------------
@@ -744,7 +744,7 @@ function testA2aAskDoesNotShowTheOldQuestionAgainWhenTheAnswerHasNotTakenEffect(
 function testA2aConversationForgottenWhileItsCallRunsIsKeptWhenTheCallReturns() returns error? {
     A2aToolKit toolkit = check new (a2aScriptedAgentUrl);
     test:assertEquals(check a2aAsk(toolkit, "echo warm", "in-use"), "warm");
-    string? contextId = toolkit.conversationOf("in-use")?.contextId;
+    string? contextId = toolkit.conversationOf("in-use")?.remoteSessionId;
     test:assertTrue(contextId is string);
 
     // The remote agent holds the request until the test releases it, so the call is in flight throughout.
@@ -760,14 +760,14 @@ function testA2aConversationForgottenWhileItsCallRunsIsKeptWhenTheCallReturns() 
     test:assertTrue(a2aHoldStartCount() > startedBefore, "the request reached the agent");
     // More conversations than the toolkit keeps arrive while that call is running, so its conversation is forgotten.
     foreach int i in 0 ..< A2A_MAX_CONVERSATIONS + 5 {
-        toolkit.store(string `newer-${i}`, {contextId: string `context-${i}`});
+        toolkit.store(string `newer-${i}`, {remoteSessionId: string `context-${i}`});
     }
     test:assertEquals(toolkit.conversationOf("in-use"), {});
     a2aReleaseHold();
     string firstReply = check wait first;
     test:assertEquals(firstReply, "held work finished");
     // The reply names its context, so the conversation is remembered again.
-    test:assertEquals(toolkit.conversationOf("in-use")?.contextId, contextId);
+    test:assertEquals(toolkit.conversationOf("in-use")?.remoteSessionId, contextId);
 }
 
 @test:Config {groups: ["a2a"]}
