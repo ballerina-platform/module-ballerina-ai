@@ -105,6 +105,8 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
     private static final String TOOLS_ARG_NAME = "tools";
     private static final String SKILLS_ARG_NAME = "skills";
     private static final String LOCAL_SKILL_SOURCE_NAME = "LocalSkillSource";
+    private static final String PACKAGED_SKILL_SOURCE_NAME = "PackagedSkillSource";
+    private static final String SKILL_RESOURCE_PATH_FIELD = "resourcePath";
     private static final String SKILL_NAME = "Skill";
     private static final String SKILL_PATH_FIELD = "path";
     private static final String SKILL_NAME_FIELD = "name";
@@ -228,12 +230,14 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
 
     /**
      * Collects the statically identifiable skill entries from the `skills` argument of every `ai:Agent` constructed
-     * within the `init` method. An inline mapping is classified by its fields: `path` makes it a local skill source
-     * and `name` an inline skill, recorded only when the value resolves statically. A variable reference is classified
-     * by its type and recorded under its variable name. Anything else is skipped.
+     * within the `init` method. An inline mapping is classified by its fields: `resourcePath` makes it a packaged skill
+     * source, `path` a local skill source and `name` an inline skill, recorded only when the value resolves
+     * statically. A variable reference is classified by its type and recorded under its variable name. Anything else
+     * is skipped.
      */
     private List<SkillMetadata> getSkills(SemanticModel semanticModel, List<NewExpressionNode> agentNewExpressions) {
         TypeSymbol localSkillSourceType = getAiType(semanticModel, LOCAL_SKILL_SOURCE_NAME);
+        TypeSymbol packagedSkillSourceType = getAiType(semanticModel, PACKAGED_SKILL_SOURCE_NAME);
         TypeSymbol skillType = getAiType(semanticModel, SKILL_NAME);
         List<SkillMetadata> skills = new ArrayList<>();
         for (NewExpressionNode newExpression : agentNewExpressions) {
@@ -244,7 +248,7 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                 continue;
             }
             for (Node element : skillsList.get().expressions()) {
-                getSkillMetadata(semanticModel, localSkillSourceType, skillType, element)
+                getSkillMetadata(semanticModel, localSkillSourceType, packagedSkillSourceType, skillType, element)
                         .filter(skill -> !skills.contains(skill))
                         .ifPresent(skills::add);
             }
@@ -253,9 +257,15 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
     }
 
     private Optional<SkillMetadata> getSkillMetadata(SemanticModel semanticModel, TypeSymbol localSkillSourceType,
-                                                     TypeSymbol skillType, Node element) {
+                                                     TypeSymbol packagedSkillSourceType, TypeSymbol skillType,
+                                                     Node element) {
         Node skill = unwrapCheck(element);
         if (skill instanceof MappingConstructorExpressionNode mapping) {
+            Optional<ExpressionNode> resourcePath = getMappingFieldValue(mapping, SKILL_RESOURCE_PATH_FIELD);
+            if (resourcePath.isPresent()) {
+                return Optional.ofNullable(getStaticStringValue(semanticModel, resourcePath.get()))
+                        .map(value -> new SkillMetadata(SkillKind.PACKAGED_SKILL_SOURCE, value, null));
+            }
             Optional<ExpressionNode> path = getMappingFieldValue(mapping, SKILL_PATH_FIELD);
             if (path.isPresent()) {
                 return Optional.ofNullable(getStaticStringValue(semanticModel, path.get()))
@@ -275,6 +285,9 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
         }
         if (subtypeOf(type.get(), localSkillSourceType)) {
             return Optional.of(new SkillMetadata(SkillKind.LOCAL_SKILL_SOURCE, null, variableName.get()));
+        }
+        if (subtypeOf(type.get(), packagedSkillSourceType)) {
+            return Optional.of(new SkillMetadata(SkillKind.PACKAGED_SKILL_SOURCE, null, variableName.get()));
         }
         if (subtypeOf(type.get(), skillType)) {
             return Optional.of(new SkillMetadata(SkillKind.INLINE_SKILL, null, variableName.get()));

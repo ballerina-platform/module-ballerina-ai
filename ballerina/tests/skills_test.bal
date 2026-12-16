@@ -15,6 +15,7 @@
 // under the License.
 
 import ballerina/file;
+import ballerina/jballerina.java;
 import ballerina/test;
 
 const SKILLS_RESOURCES = "tests/resources/skills";
@@ -308,6 +309,11 @@ isolated client class SkillsMockLLM {
     *ModelProvider;
 
     private string systemPrompt = "";
+    private final string skillName;
+
+    isolated function init(string skillName = "single-skill") {
+        self.skillName = skillName;
+    }
 
     isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
             string? stop = ()) returns ChatAssistantMessage|Error {
@@ -326,7 +332,7 @@ isolated client class SkillsMockLLM {
         if tools.some(tool => tool.name == ACTIVATE_SKILL_TOOL) {
             return {
                 role: ASSISTANT,
-                toolCalls: [{name: ACTIVATE_SKILL_TOOL, arguments: {name: "single-skill"}, id: "call-1"}]
+                toolCalls: [{name: ACTIVATE_SKILL_TOOL, arguments: {name: self.skillName}, id: "call-1"}]
             };
         }
         return {role: ASSISTANT, content: "No skills available"};
@@ -358,3 +364,174 @@ function testReadBinarySkillResource() returns error? {
     test:assertEquals(content.message(),
         "Resource 'assets/logo.png' of skill 'binary-skill' is a binary file and cannot be returned as text");
 }
+
+@test:Config {groups: ["skills"], dataProvider: invalidPackagedSkillPathData}
+function testInvalidPackagedSkillPathFails(string resourcePath) {
+    map<SkillInfo>|Error skills = loadSkills([{resourcePath}]);
+    if skills !is Error {
+        test:assertFail(string `Expected an error for packaged skill path '${resourcePath}'`);
+    }
+    test:assertTrue(skills.message().startsWith("Invalid packaged skill path"), skills.message());
+}
+
+function invalidPackagedSkillPathData() returns string[][] => [
+    [""],
+    ["/"],
+    ["../outside/skills"],
+    ["pkg/../../skills"],
+    ["pkg\\agent\\skills"]
+];
+
+@test:Config {groups: ["skills"]}
+function testMissingPackagedSkillPathFails() {
+    map<SkillInfo>|Error skills = loadSkills([{resourcePath: "no_such_package/agent/skills"}]);
+    if skills !is Error {
+        test:assertFail("Expected an error for a packaged skill path that is not in the resources directory");
+    }
+    test:assertEquals(skills.message(),
+        "Packaged skill path 'no_such_package/agent/skills' does not exist in the 'resources' directory");
+}
+
+// A packaged skill. `bal test` puts the package's own `resources` directory on the class path, but the `ai` package
+// must not ship test fixtures, so these tests put a directory that holds the fixture on the class path instead.
+const PACKAGED_CLASS_PATH_ENTRY = SKILLS_RESOURCES + "/../packaged";
+const PACKAGED_SKILL_PATH = "ai_tests/skills/packaged-skill";
+const CLASS_PATH_PROPERTY = "java.class.path";
+
+@test:Config {groups: ["skills"]}
+function testReadPackagedSkillResource() returns error? {
+    string? classPath = check setPackagedClassPath();
+    map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
+    string|Error content = skills is Error ? skills
+        : new SkillsToolKit(skills).readSkillResource("packaged-skill", "references/guide.md");
+    restoreClassPath(classPath);
+    test:assertEquals(check content, "# Packaged guide\n\nFollow the packaged guide.\n");
+}
+
+@test:Config {groups: ["skills"], dataProvider: rejectedPackagedResourceData}
+function testRejectedPackagedSkillResource(string resourcePath, string expectedMessage) returns error? {
+    string? classPath = check setPackagedClassPath();
+    map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
+    string|Error content = skills is Error ? skills
+        : new SkillsToolKit(skills).readSkillResource("packaged-skill", resourcePath);
+    restoreClassPath(classPath);
+    _ = check skills;
+    if content !is Error {
+        test:assertFail(string `Expected '${resourcePath}' to be rejected`);
+    }
+    test:assertTrue(content.message().includes(expectedMessage), content.message());
+}
+
+function rejectedPackagedResourceData() returns string[][] => [
+    ["../x", "must start with 'references/' or 'assets/'"],
+    ["references/../../x", "must not contain '..'"],
+    ["references/..\\..\\x", "must not contain '..'"],
+    ["references/nested/ignored.md", "is not available in skill 'packaged-skill'"],
+    ["references/unlisted.md", "is not available in skill 'packaged-skill'"]
+];
+
+@test:Config {groups: ["skills"]}
+function testReadBinaryPackagedSkillResource() returns error? {
+    string? classPath = check setPackagedClassPath();
+    map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
+    string|Error content = skills is Error ? skills
+        : new SkillsToolKit(skills).readSkillResource("packaged-skill", "assets/logo.png");
+    restoreClassPath(classPath);
+    test:assertEquals((check skills).get("packaged-skill").resources, ["assets/logo.png", "references/guide.md"]);
+    if content !is Error {
+        test:assertFail("Expected an error when reading a binary resource");
+    }
+    test:assertEquals(content.message(),
+        "Resource 'assets/logo.png' of skill 'packaged-skill' is a binary file and cannot be returned as text");
+}
+
+@test:Config {groups: ["skills"]}
+function testPackagedSkillResourceIsReadFromTheClassPathOnly() returns error? {
+    string? classPath = check setPackagedClassPath();
+    map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
+    restoreClassPath(classPath);
+    // The skill was listed from the fixture directory; once it is off the class path, its files can't be read.
+    string|Error content = new SkillsToolKit(check skills).readSkillResource("packaged-skill", "references/guide.md");
+    if content !is Error {
+        test:assertFail("Expected an error when the skill is no longer on the class path");
+    }
+    test:assertEquals(content.message(), "Failed to read resource 'references/guide.md' of skill 'packaged-skill'");
+}
+
+const PACKAGED_SKILLS_DIR_PATH = "ai_tests/skills";
+
+@test:Config {groups: ["skills"]}
+function testLoadPackagedDirectoryOfSkills() returns error? {
+    string? classPath = check setPackagedClassPath();
+    map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILLS_DIR_PATH}]);
+    restoreClassPath(classPath);
+    map<SkillInfo> & readonly loaded = check skills;
+    // broken-skill has no frontmatter and not-a-skill has no SKILL.md: both are skipped.
+    test:assertEquals(loaded.keys().sort(), ["packaged-skill", "second-skill"]);
+    test:assertEquals(loaded.get("packaged-skill").resources, ["assets/logo.png", "references/guide.md"]);
+    test:assertEquals(loaded.get("second-skill").resources, []);
+    test:assertEquals(loaded.get("second-skill").description,
+        "A second packaged skill, used for testing a directory of skills.");
+}
+
+@test:Config {groups: ["skills"]}
+function testReadResourceOfSkillInPackagedDirectory() returns error? {
+    string? classPath = check setPackagedClassPath();
+    map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILLS_DIR_PATH}]);
+    string|Error content = skills is Error ? skills
+        : new SkillsToolKit(skills).readSkillResource("packaged-skill", "references/guide.md");
+    restoreClassPath(classPath);
+    test:assertEquals(check content, "# Packaged guide\n\nFollow the packaged guide.\n");
+}
+
+@test:Config {groups: ["skills"]}
+function testAgentWithPackagedSkill() returns error? {
+    string? classPath = check setPackagedClassPath();
+    SkillsMockLLM model = new ("packaged-skill");
+    Agent|Error agent = new (
+        systemPrompt = {role: "Skills Agent", instructions: "Use skills"},
+        model = model,
+        skills = [{resourcePath: PACKAGED_SKILL_PATH}]
+    );
+    Trace|Error trace = agent is Error ? agent : agent.run("Use the packaged skill", td = Trace);
+    restoreClassPath(classPath);
+
+    Trace result = check trace;
+    string systemPrompt = model.getSystemPrompt();
+    test:assertTrue(systemPrompt.includes("<name>packaged-skill</name>"), systemPrompt);
+    ChatAssistantMessage|ChatFunctionMessage|Error activation = result.iterations[0].output[0];
+    if activation !is ChatFunctionMessage {
+        test:assertFail("Expected the first iteration to activate the packaged skill");
+    }
+    test:assertEquals(activation.name, ACTIVATE_SKILL_TOOL);
+    string content = activation.content ?: "";
+    test:assertTrue(content.startsWith("<skill_content name=\"packaged-skill\">"), content);
+    test:assertTrue(content.includes("Read `references/guide.md`."), content);
+    // The packaged files are listed for the model to read.
+    test:assertTrue(content.includes("<resource>references/guide.md</resource>"), content);
+    test:assertTrue(content.includes("<resource>assets/logo.png</resource>"), content);
+}
+
+# Puts the directory that holds the packaged test skill on the class path, in place of the current class path.
+#
+# + return - The current class path, to restore with `restoreClassPath`
+function setPackagedClassPath() returns string?|error {
+    string entry = check file:getAbsolutePath(PACKAGED_CLASS_PATH_ENTRY);
+    string? classPath = java:toString(getSystemProperty(java:fromString(CLASS_PATH_PROPERTY)));
+    _ = setSystemProperty(java:fromString(CLASS_PATH_PROPERTY), java:fromString(entry));
+    return classPath;
+}
+
+function restoreClassPath(string? classPath) {
+    _ = setSystemProperty(java:fromString(CLASS_PATH_PROPERTY), java:fromString(classPath ?: ""));
+}
+
+isolated function getSystemProperty(handle key) returns handle = @java:Method {
+    'class: "java.lang.System",
+    name: "getProperty"
+} external;
+
+isolated function setSystemProperty(handle key, handle value) returns handle = @java:Method {
+    'class: "java.lang.System",
+    name: "setProperty"
+} external;

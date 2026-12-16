@@ -26,9 +26,11 @@ final ai:Skill toneSkill = {
 
 final ai:LocalSkillSource sharedSkills = {path: "./shared-skills"};
 
+final ai:PackagedSkillSource policySkills = {resourcePath: "support/supportAgent/skills/policies"};
+
 isolated function skillsDir() returns string => "./dynamic-skills";
 
-// Lists local skill sources and inline skills: literal entries are recorded with their path or name,
+// Lists local and packaged skill sources and inline skills: literal entries are recorded with their path or name,
 // and variables with their variable name. An entry whose path is not statically known is skipped.
 public isolated class SupportAgent {
     *ai:FixedTypedAgent;
@@ -42,6 +44,8 @@ public isolated class SupportAgent {
             skills = [
                 {path: SKILLS_DIR},
                 sharedSkills,
+                {resourcePath: "support/supportAgent/skills/refunds"},
+                policySkills,
                 toneSkill,
                 {name: "escalation", description: "When to escalate.", instructions: "Escalate refunds over $500."},
                 {path: skillsDir()}

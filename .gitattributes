@@ -18,4 +18,5 @@
 
 # Skill test fixtures are compared byte for byte, so keep their line endings
 ballerina/tests/resources/skills/** text eol=lf
+ballerina/tests/resources/packaged/** text eol=lf
 *.png          binary

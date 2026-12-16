@@ -44,6 +44,23 @@ public type LocalSkillSource record {|
     string path;
 |};
 
+# Represents a skill, or a directory of skills, packaged with the program in the `resources` directory of a
+# package. `bal build` bundles the `resources` directory into the executable, so a packaged skill is loaded the
+# same way wherever the program runs, and nothing beside the program has to be deployed.
+#
+# The `resources` directories of a program and all its dependencies are merged into one namespace in the executable.
+# Keep a package's skills under a directory named after the package and the agent, such as
+# `resources/<package>/<agent>/skills/`. This avoids clashes but does not isolate the skills: another package that
+# packages files under the same path adds them, so it can add files to a skill (such as `references/extra.md`) or
+# skills to a directory of skills. Only a file that both packages hold is resolved to one of them, and `bal build`
+# warns about it.
+public type PackagedSkillSource record {|
+    # Path to a skill directory (a directory that contains a `SKILL.md` file), or to a directory whose immediate
+    # sub-directories are skill directories, relative to the package's `resources` directory
+    # (e.g. `finance_app/financeAgent/skills/expense-report`)
+    string resourcePath;
+|};
+
 # Represents a skill defined inline in code, without a file system.
 public type Skill record {|
     # The unique name of the skill
@@ -57,7 +74,7 @@ public type Skill record {|
 |};
 
 # Represents a source of skills for an agent.
-public type SkillSource LocalSkillSource|Skill;
+public type SkillSource LocalSkillSource|PackagedSkillSource|Skill;
 
 # A skill loaded and validated by the agent.
 type SkillInfo readonly & record {|
@@ -69,6 +86,8 @@ type SkillInfo readonly & record {|
     string instructions;
     # The real path of the skill directory, for local skills
     string? baseDir;
+    # The path of the skill directory relative to the `resources` directory, for packaged skills
+    string? packagedDir;
     # The resource contents, for inline skills
     map<string>? inlineResources;
     # The relative paths of the resources the skill exposes
@@ -88,8 +107,14 @@ type ParsedSkillMd record {|
 isolated function loadSkills(SkillSource[] skillSources) returns map<SkillInfo> & readonly|Error {
     map<SkillInfo> skills = {};
     foreach SkillSource skillSource in skillSources {
-        SkillInfo[] loadedSkills = skillSource is LocalSkillSource
-            ? check loadLocalSkills(skillSource.path) : [check loadInlineSkill(skillSource)];
+        SkillInfo[] loadedSkills;
+        if skillSource is LocalSkillSource {
+            loadedSkills = check loadLocalSkills(skillSource.path);
+        } else if skillSource is PackagedSkillSource {
+            loadedSkills = check loadPackagedSkills(skillSource.resourcePath);
+        } else {
+            loadedSkills = [check loadInlineSkill(skillSource)];
+        }
         foreach SkillInfo skill in loadedSkills {
             if skills.hasKey(skill.name) {
                 log:printWarn(string `Skipping duplicate skill '${skill.name}': a skill with the same name is already loaded`);
@@ -153,12 +178,94 @@ isolated function loadLocalSkill(string dir) returns SkillInfo|Error {
             description,
             instructions,
             baseDir: check getRealPath(dir),
+            packagedDir: (),
             inlineResources: (),
             resources: resources.cloneReadOnly()
         };
     } on fail error err {
         return error Error(string `Invalid skill at '${dir}': ${err.message()}`, err);
     }
+}
+
+isolated function loadPackagedSkills(string resourcePath) returns SkillInfo[]|Error {
+    string dir = re `^/+|/+$`.replaceAll(resourcePath.trim(), "");
+    if dir.length() == 0 || re `[/\\]`.split(dir).indexOf("..") !is () || dir.includes("\\") {
+        return error Error(string `Invalid packaged skill path '${resourcePath}': use a path relative to the ` +
+            "'resources' directory, separated by '/', without '..'");
+    }
+    string[] files = check listPackagedFiles(dir);
+    if files.length() == 0 {
+        return error Error(string `Packaged skill path '${resourcePath}' does not exist in the 'resources' directory`);
+    }
+    if files.indexOf(SKILL_FILE_NAME) !is () {
+        return [check loadPackagedSkill(dir, files)];
+    }
+
+    // A directory of skills: each immediate sub-directory with a SKILL.md is a skill.
+    string[] subDirs = [];
+    foreach string file in files {
+        string[] segments = re `/`.split(file);
+        if segments.length() == 2 && segments[1] == SKILL_FILE_NAME {
+            subDirs.push(segments[0]);
+        }
+    }
+    SkillInfo[] skills = [];
+    foreach string subDir in subDirs.sort() {
+        string prefix = subDir + "/";
+        string[] subFiles = from string file in files
+            where file.startsWith(prefix)
+            select file.substring(prefix.length());
+        SkillInfo|Error skill = loadPackagedSkill(string `${dir}/${subDir}`, subFiles);
+        if skill is Error {
+            log:printWarn(string `Skipping skill: ${skill.message()}`);
+            continue;
+        }
+        skills.push(skill);
+    }
+    if skills.length() == 0 {
+        log:printWarn(string `No skills found in packaged skill path '${resourcePath}'`);
+    }
+    return skills;
+}
+
+# Loads a packaged skill.
+#
+# + dir - The path of the skill directory relative to the `resources` directory
+# + files - The files of the skill directory, relative to it
+# + return - The loaded skill, or an `Error` if it is invalid
+isolated function loadPackagedSkill(string dir, string[] files) returns SkillInfo|Error {
+    do {
+        string content = check readPackagedFileString(dir, SKILL_FILE_NAME);
+        ParsedSkillMd {name, description, instructions} = check parseSkillMd(content);
+        string[] segments = re `/`.split(dir);
+        warnSpecViolations(name, description, segments[segments.length() - 1]);
+        // Like a local skill, only the files directly in references/ and assets/ are resources.
+        string[] resources = from string file in files
+            let string[] parts = re `/`.split(file)
+            where parts.length() == 2 && (parts[0] == REFERENCES_DIR || parts[0] == ASSETS_DIR)
+            order by file
+            select file;
+        return {
+            name,
+            description,
+            instructions,
+            baseDir: (),
+            packagedDir: dir,
+            inlineResources: (),
+            resources: resources.cloneReadOnly()
+        };
+    } on fail error err {
+        return error Error(string `Invalid packaged skill at 'resources/${dir}': ${err.message()}`, err);
+    }
+}
+
+isolated function readPackagedFileString(string skillDir, string relativePath) returns string|Error {
+    byte[] bytes = check readPackagedFile(skillDir, relativePath);
+    string|error content = string:fromBytes(bytes);
+    if content is error {
+        return error Error(string `Packaged file 'resources/${skillDir}/${relativePath}' is not UTF-8 text`, content);
+    }
+    return content;
 }
 
 isolated function loadInlineSkill(Skill skill) returns SkillInfo|Error {
@@ -169,6 +276,7 @@ isolated function loadInlineSkill(Skill skill) returns SkillInfo|Error {
         description: skill.description,
         instructions: skill.instructions,
         baseDir: (),
+        packagedDir: (),
         inlineResources: skill.resources.cloneReadOnly(),
         resources: skill.resources.keys().sort().cloneReadOnly()
     };
@@ -373,6 +481,19 @@ ${skill.instructions}
         if inlineResources is map<string> {
             return inlineResources.get(resourcePath);
         }
+        string? packagedDir = skill.packagedDir;
+        if packagedDir is string {
+            byte[]|Error bytes = readPackagedFile(packagedDir, resourcePath);
+            if bytes is Error {
+                return error Error(string `Failed to read resource '${resourcePath}' of skill '${skillName}'`, bytes);
+            }
+            string|error content = string:fromBytes(bytes);
+            if content is error {
+                return error Error(string `Resource '${resourcePath}' of skill '${skillName}' is a binary file ` +
+                    "and cannot be returned as text");
+            }
+            return content;
+        }
         string? baseDir = skill.baseDir;
         if baseDir is () {
             return error Error(string `Resource '${resourcePath}' is not available in skill '${skillName}'`);
@@ -405,5 +526,25 @@ ${skill.instructions}
 }
 
 isolated function getRealPath(string path) returns string|Error = @java:Method {
+    'class: "io.ballerina.stdlib.ai.SkillUtils"
+} external;
+
+# Lists the files under a directory of the `resources` directory packaged with the program, recursively, from the
+# first jar or directory on the class path that holds any.
+#
+# + dir - The directory, relative to the `resources` directory
+# + return - The file paths relative to `dir`, empty if there are none, or an `Error`
+isolated function listPackagedFiles(string dir) returns string[]|Error = @java:Method {
+    'class: "io.ballerina.stdlib.ai.SkillUtils"
+} external;
+
+# Reads a file of a skill packaged with the program in the `resources` directory. The file is read from the same
+# jar or directory that the skill's `SKILL.md` is in, which is the one `listPackagedFiles` lists the skill from.
+#
+# + skillDir - The skill directory, relative to the `resources` directory, separated by `/`
+# + relativePath - The file path, relative to the skill directory, separated by `/`; absolute paths, `..` segments
+# and backslashes are refused
+# + return - The file content, or an `Error`
+isolated function readPackagedFile(string skillDir, string relativePath) returns byte[]|Error = @java:Method {
     'class: "io.ballerina.stdlib.ai.SkillUtils"
 } external;

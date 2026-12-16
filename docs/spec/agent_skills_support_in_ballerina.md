@@ -102,6 +102,16 @@ public type LocalSkillSource record {|
     string path;
 |};
 
+# Represents a skill, or a directory of skills, packaged with the program in the `resources` directory of a
+# package. `bal build` bundles the `resources` directory into the executable, so a packaged skill is loaded the
+# same way wherever the program runs, and nothing beside the program has to be deployed.
+public type PackagedSkillSource record {|
+    # Path to a skill directory (a directory that contains a `SKILL.md` file), or to a directory whose immediate
+    # sub-directories are skill directories, relative to the package's `resources` directory
+    # (e.g. `finance_app/financeAgent/skills/expense-report`)
+    string resourcePath;
+|};
+
 # Represents a skill defined inline in code, without a file system.
 public type Skill record {|
     # The unique name of the skill
@@ -115,7 +125,7 @@ public type Skill record {|
 |};
 
 # Represents a source of skills for an agent.
-public type SkillSource LocalSkillSource|Skill;
+public type SkillSource LocalSkillSource|PackagedSkillSource|Skill;
 ```
 
 `ai:AgentConfiguration` gets a new optional field, `skills`, placed after `tools`. Agents that do not set it behave exactly as they do today:
@@ -146,6 +156,8 @@ The agent metadata that the compiler plugin records for custom agents (`ai:Agent
 public enum SkillKind {
     # A skill directory, or a directory of skills, on the local file system
     LOCAL_SKILL_SOURCE,
+    # A skill directory, or a directory of skills, packaged in the `resources` directory of a package
+    PACKAGED_SKILL_SOURCE,
     # A skill defined inline in code
     INLINE_SKILL
 }
@@ -154,7 +166,8 @@ public enum SkillKind {
 public type SkillMetadata record {|
     # The kind of skill entry
     SkillKind kind;
-    # The path of a local skill source, when it is written as a literal
+    # The path of a local skill source, or the resource path of a packaged skill source, when it is written as a
+    # literal
     string path?;
     # The name of an inline skill when it is written as a literal, or otherwise the variable name used in the
     # agent for the skill entry
@@ -168,7 +181,7 @@ public type AgentMetadataConfig record {|
 |};
 ```
 
-For example, an agent configured with `skills = [{path: "./skills"}, toneSkill]` is recorded as `skills: [{kind: ai:LOCAL_SKILL_SOURCE, path: "./skills"}, {kind: ai:INLINE_SKILL, name: "toneSkill"}]`. Entries that cannot be resolved at compile time, such as a path computed by a function call, are skipped.
+For example, an agent configured with `skills = [{path: "./skills"}, {resourcePath: "finance_app/expenseAgent/skills"}, toneSkill]` is recorded as `skills: [{kind: ai:LOCAL_SKILL_SOURCE, path: "./skills"}, {kind: ai:PACKAGED_SKILL_SOURCE, path: "finance_app/expenseAgent/skills"}, {kind: ai:INLINE_SKILL, name: "toneSkill"}]`. Entries that cannot be resolved at compile time, such as a path computed by a function call, are skipped.
 
 ### 2. Skill discovery and loading
 
@@ -181,6 +194,13 @@ For each `LocalSkillSource`:
 - If `path` does not exist or cannot be read, agent initialization fails.
 - A relative `path` is resolved against the **current working directory of the running program**, not against the Ballerina source file or the project root. For example, if the program is started with `bal run` from `/home/user/finance-agent`, then `{path: "./skills"}` refers to `/home/user/finance-agent/skills`. Use an absolute path, or a path from a configurable variable, when the program may be started from a different directory.
 - Paths *inside* a skill are a separate matter: resource paths such as `references/policy.md` are always relative to that skill's own directory (the directory that contains its `SKILL.md`).
+
+For each `PackagedSkillSource`:
+
+- `resourcePath` is relative to the package's `resources` directory, which `bal build` bundles into the executable. It must be separated by `/`, and must not be absolute or contain `..`; otherwise agent initialization fails.
+- The same rules as for a `LocalSkillSource` decide between a single skill directory and a parent directory of skills, and a `resourcePath` with no packaged files under it fails agent initialization.
+- The files are read from the bundled resources, not from the file system, so the skill is found wherever the program runs: with `bal run`, with `java -jar` from any directory, with `bal test`, and from a GraalVM native image.
+- The recommended layout is `resources/<package>/<agent>/skills/<skill-name>/`. `bal build` merges the `resources` directories of the program and all its dependencies into one namespace, so keep a package's skills under a directory named after the package and the agent, such as `resources/<package>/<agent>/skills/`. This avoids clashes but does not isolate the skills: another package that packages files under the same path adds them, so it can add files to a skill or skills to a directory of skills. Only a file that both packages hold is resolved to one of them, and `bal build` warns about it.
 
 For each inline `Skill`, the record is used as-is after the same `name` and `description` validation (see [`SKILL.md` format and validation](#3-skillmd-format-and-validation)); the directory-name check does not apply.
 
@@ -369,7 +389,7 @@ This guarantees that existing agents are unaffected by this feature, in behaviou
 
 - **Skills belong to the agent, not to a session.** Like `tools`, `skills` is configuration. Skills are loaded once during agent initialization and kept in read-only fields of the `ai:Agent` object. Every session handled by the agent sees the same catalog.
 - **No new state is stored.** The agent does not keep a record of which skills are active. An activation is simply an `__activate_skill__` tool call and its result in the session's conversation history, stored in `ai:Memory` like any other tool call. No changes to `ai:Memory` or memory stores are needed.
-- **Deployment**: Because skills are loaded from the local file system at initialization and resources are read from disk on demand, every instance of a horizontally scaled application must be deployed with the same skill files.
+- **Deployment**: Local skills are loaded from the file system at initialization and their resources are read from disk on demand, so every instance of a horizontally scaled application must be deployed with the same skill files. Packaged skills are part of the executable, so they need nothing beside it.
 
 ### 8. Usage examples
 
@@ -385,6 +405,21 @@ final ai:Agent expenseAgent = check new (
     },
     model = check ai:getDefaultModelProvider(),
     skills = [{path: "./skills"}]
+);
+```
+
+#### Packaging skills with the program
+
+Put the skills under the package's `resources` directory, for example `resources/finance_app/expenseAgent/skills/expense-report/SKILL.md`, and refer to them relative to it:
+
+```ballerina
+final ai:Agent expenseAgent = check new (
+    systemPrompt = {
+        role: "Finance Assistant",
+        instructions: "Help employees with finance-related tasks."
+    },
+    model = check ai:getDefaultModelProvider(),
+    skills = [{resourcePath: "finance_app/expenseAgent/skills"}]
 );
 ```
 
@@ -436,14 +471,15 @@ final ai:Agent agent = check new (
 
 - **Read-only access**: The skill tools can only read files; they cannot write, delete, or execute anything.
 - **Allow-listed files only**: `__read_skill_resource__` can only return files that were discovered as resources of a skill during loading. Arbitrary paths are rejected.
-- **Path traversal protection**: Paths containing `..` are rejected, and for local skills the resolved absolute path must be inside the skill's directory, which also blocks escapes through symbolic links.
+- **Path traversal protection**: Paths containing `..` are rejected, and for local skills the resolved absolute path must be inside the skill's directory, which also blocks escapes through symbolic links. A packaged skill can only name files under the `resources` directory bundled into the program.
+- **Packaged skills from dependencies**: The `resources` directories of a program and its dependencies are merged, so a dependency that packages files under the same path as a packaged skill adds them to it. Only depend on packages you trust, and keep skills under `resources/<package>/<agent>/skills/`.
 - **No script execution**: The Agent Skills format allows a `scripts/` folder. This proposal does not execute scripts and does not expose `scripts/` contents.
 - **Trust in skill content**: Skill instructions become part of the model's context, so skills should be treated with the same trust as the agent's own instructions. Developers should only load skills from sources they control.
 
 ## Limitations and Out of Scope
 
 - **Script execution**: Files in a skill's `scripts/` folder are not executed or exposed.
-- **Remote skill sources**: Only local file system and inline skills are supported. Loading skills from Git repositories or URLs can be added later as new members of the `SkillSource` union.
+- **Remote skill sources**: Only local, packaged and inline skills are supported. Loading skills from Git repositories or URLs can be added later as new members of the `SkillSource` union.
 - **Binary resources**: Resources are returned as text. Binary files are listed but cannot be read (see [Future Work](#future-work)).
 - **Changes after initialization**: Skills are loaded once at agent initialization. Changes to skill files on disk are not picked up until the agent is re-created (resource contents, however, are read at request time).
 
@@ -476,7 +512,7 @@ It is not ported as a toolkit for the reason described above: a skill needs both
 The following choices were made in this proposal. They are listed here, with the reasoning behind each, so that reviewers can revisit them.
 
 1. **`skills` is optional.** It is an optional field of `ai:AgentConfiguration`, and when it is absent or empty the agent adds nothing related to skills. This keeps the feature fully opt-in and leaves existing agents unchanged.
-2. **Both file-based and inline skills are supported.** `LocalSkillSource` covers the standard Agent Skills format, while inline `ai:Skill` records are useful for tests, for small skills that live with the code, and for environments without a writable or bundled file system.
+2. **File-based, packaged and inline skills are supported.** `LocalSkillSource` covers the standard Agent Skills format on the file system, `PackagedSkillSource` the same format bundled into the executable, so that skills ship with the program, while inline `ai:Skill` records are useful for tests, for small skills that live with the code, and for environments without a writable or bundled file system.
 3. **Tool names are reserved.** `__activate_skill__` and `__read_skill_resource__` follow the double-underscore convention of the agent's structured-output tool, to reduce the chance of clashing with user-defined tools. They don't mention Ballerina, since the model doesn't need to know the implementation language. A clash with a user tool fails agent initialization.
 4. **Relative paths resolve against the current working directory.** This is consistent with how other file-based APIs in Ballerina resolve relative paths. Developers who need a fixed location should use an absolute path or a configurable variable.
 5. **Missing paths fail; empty directories warn.** A source path that does not exist fails agent initialization, as it almost always indicates a misconfiguration. A parent directory that exists but contains no skills only logs a warning.
@@ -494,7 +530,7 @@ The following choices were made in this proposal. They are listed here, with the
 
 ### Changes to the `ballerina/ai` module
 
-- Add the public types `ai:LocalSkillSource`, `ai:Skill`, and `ai:SkillSource`.
+- Add the public types `ai:LocalSkillSource`, `ai:PackagedSkillSource`, `ai:Skill`, and `ai:SkillSource`.
 - Add the `skills` field to `ai:AgentConfiguration`.
 - Add internal logic to discover and validate skills, parse `SKILL.md` frontmatter (using `ballerina/data.yaml`), and list resources (using `ballerina/file` and `ballerina/io`).
 - Add an internal toolkit providing the `__activate_skill__` and `__read_skill_resource__` tools, and register it with the agent's tool store when skills are configured.

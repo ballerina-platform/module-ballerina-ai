@@ -137,6 +137,8 @@ public type ToolMetadata record {|
 public enum SkillKind {
     # A skill directory, or a directory of skills, on the local file system
     LOCAL_SKILL_SOURCE,
+    # A skill directory, or a directory of skills, packaged in the `resources` directory of a package
+    PACKAGED_SKILL_SOURCE,
     # A skill defined inline in code
     INLINE_SKILL
 }
@@ -145,7 +147,8 @@ public enum SkillKind {
 public type SkillMetadata record {|
     # The kind of skill entry
     SkillKind kind;
-    # The path of a local skill source, when it is written as a literal
+    # The path of a local skill source, or the resource path of a packaged skill source, when it is written as a
+    # literal
     string path?;
     # The name of an inline skill when it is written as a literal, or otherwise the variable name used in the
     # agent for the skill entry

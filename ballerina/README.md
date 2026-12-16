@@ -315,7 +315,26 @@ description: Prepares and validates employee expense reports. Use when the user 
 
 Skills are loaded with progressive disclosure: only each skill's name and description are added to the system prompt. The agent loads a skill's full instructions, and the resource files it lists, on demand through the built-in `__activate_skill__` and `__read_skill_resource__` tools. Reading a binary resource (such as an image or a PDF) returns an error, since tool results are text.
 
-A skill source is either a path to a skill directory (or to a directory of skills), or a skill defined inline. A relative path is resolved against the current working directory of the running program.
+A skill source is one of:
+
+- **A local skill source**, `{path: "..."}`: a path to a skill directory, or to a directory of skills, on the file system. A relative path is resolved against the current working directory of the running program, so the skill files must be deployed beside the program.
+- **A packaged skill source**, `{resourcePath: "..."}`: a skill directory, or a directory of skills, in the package's `resources` directory, relative to it. `bal build` bundles `resources` into the executable, so the skills are loaded the same way wherever the program runs, including from a GraalVM native image, and nothing has to be deployed beside it.
+- **An inline skill**: a skill defined in code.
+
+The recommended layout for packaged skills is `resources/<package>/<agent>/skills/<skill-name>/`:
+
+```
+resources/
+└── finance_app/
+    └── expenseAgent/
+        └── skills/
+            └── expense-report/
+                ├── SKILL.md
+                └── references/
+                    └── policy.md
+```
+
+`bal build` merges the `resources` directories of the program and all its dependencies into one namespace, so keep a package's skills under a directory named after the package and the agent, such as `resources/<package>/<agent>/skills/`. This avoids clashes but does not isolate the skills: another package that packages files under the same path adds them, so it can add files to a skill or skills to a directory of skills. Only a file that both packages hold is resolved to one of them, and `bal build` warns about it.
 
 ```ballerina
 final ai:Skill toneSkill = {
@@ -343,7 +362,8 @@ final ai:Agent mathTutorAgent = check new (
     systemPrompt = systemPrompt,
     model = model,
     tools = [sum, mult, taskManagerTools], // Provide an array of function pointers and toolkit instances
-    skills = [{path: "./skills"}, toneSkill], // Optional: skill directories and inline skills
+    // Optional: packaged skills, skill directories and inline skills
+    skills = [{resourcePath: "math_app/mathTutorAgent/skills"}, {path: "./skills"}, toneSkill],
     memory = memory
 );
 ```

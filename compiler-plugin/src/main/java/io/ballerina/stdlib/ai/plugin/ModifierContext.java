@@ -113,6 +113,7 @@ record ToolMetadata(String name, ToolKind kind, String label, String icon) {
  */
 enum SkillKind {
     LOCAL_SKILL_SOURCE,
+    PACKAGED_SKILL_SOURCE,
     INLINE_SKILL
 }
 
@@ -120,7 +121,8 @@ enum SkillKind {
  * Metadata about a single skill entry available to a custom agent.
  *
  * @param kind the kind of skill entry
- * @param path the path of a local skill source written as a literal, or {@code null}
+ * @param path the path of a local skill source, or the resource path of a packaged skill source, written as a
+ *             literal, or {@code null}
  * @param name the name of an inline skill written as a literal, or the variable name of the skill entry, or
  *             {@code null}
  */

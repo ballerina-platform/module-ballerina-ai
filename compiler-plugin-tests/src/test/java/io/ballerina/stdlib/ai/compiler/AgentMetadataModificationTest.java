@@ -166,13 +166,17 @@ public class AgentMetadataModificationTest {
     @Test
     public void testAgentMetadataAnnotationWithSkills() {
         String modifiedSource = getModifiedSourceForProject("08_custom_agent_with_skills");
-        // A literal (const-referenced) path, a `LocalSkillSource` variable, an `ai:Skill` variable, and an inline
-        // skill with a literal name are recorded in order. The local source whose path comes from a function call
+        // A literal (const-referenced) path, a `LocalSkillSource` variable, a literal packaged resource path, a
+        // `PackagedSkillSource` variable, an `ai:Skill` variable, and an inline skill with a literal name are
+        // recorded in order. The local source whose path comes from a function call
         // cannot be resolved statically and is skipped.
         Assert.assertTrue(modifiedSource.contains(
                         "@display {label: \"SupportAgent\", agentMetadata: {tools: [], skills: ["
                                 + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"./skills\"}, "
                                 + "{kind: ai:LOCAL_SKILL_SOURCE, name: \"sharedSkills\"}, "
+                                + "{kind: ai:PACKAGED_SKILL_SOURCE, path: "
+                                + "\"support/supportAgent/skills/refunds\"}, "
+                                + "{kind: ai:PACKAGED_SKILL_SOURCE, name: \"policySkills\"}, "
                                 + "{kind: ai:INLINE_SKILL, name: \"toneSkill\"}, "
                                 + "{kind: ai:INLINE_SKILL, name: \"escalation\"}], "
                                 + "systemPrompt: {role: \"Support Agent\", instructions: \"Help customers.\"}, "
