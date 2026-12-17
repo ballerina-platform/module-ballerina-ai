@@ -54,7 +54,8 @@ type ToolInfo record {|
 
 public isolated class ToolStore {
     public final map<Tool> & readonly tools;
-    private final map<()> mcpTools = {};
+    // Maps each MCP tool to the name of its dispatcher's `CallToolParams` parameter.
+    private final map<string> mcpTools = {};
     private final map<string> toolToToolKitMap = {};
 
     # Register tools to the agent. 
@@ -89,8 +90,9 @@ public isolated class ToolStore {
                 if tool is McpBaseToolKit {
                     foreach ToolConfig element in toolsFromToolKit {
                         string sanitizedName = sanitizeToolName(element.name);
+                        string paramsName = getMcpParamsName(element.caller);
                         lock {
-                            self.mcpTools[sanitizedName] = ();
+                            self.mcpTools[sanitizedName] = paramsName;
                         }
                     }
                 }
@@ -148,9 +150,7 @@ public isolated class ToolStore {
         isolated function caller = self.tools.get(name).caller;
         // The tool is executed outside any `lock` statement so that multiple tool calls can
         // run concurrently on the same tool store when parallel tool calling is enabled.
-        readonly & map<json> toolInput = self.isMcpTool(name)
-            ? {params: {name, arguments: inputValues}}.cloneReadOnly()
-            : inputValues.cloneReadOnly();
+        readonly & map<json> toolInput = self.toCallerInput(name, inputValues).cloneReadOnly();
         ToolExecutionResult|error execution = trap executeTool(caller, toolInput, context);
         if execution is error {
             log:printDebug("Tool execution failed",
@@ -210,6 +210,16 @@ public isolated class ToolStore {
         lock {
             return self.mcpTools.hasKey(toolName);
         }
+    }
+
+    // The input the tool's function is called with. An MCP tool gets the LLM's arguments wrapped in
+    // `CallToolParams`. Any other tool gets them as they are.
+    isolated function toCallerInput(string toolName, map<json> inputValues) returns map<json> {
+        string? paramsName;
+        lock {
+            paramsName = self.mcpTools[toolName];
+        }
+        return paramsName is () ? inputValues : {[paramsName]: {name: toolName, arguments: inputValues}};
     }
 
     isolated function getToolKitName(string toolName) returns string? {

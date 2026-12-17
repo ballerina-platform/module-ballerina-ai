@@ -576,7 +576,8 @@ isolated function callRequiresApproval(Agent agent, FunctionCall call) returns b
     if rule is boolean {
         return rule;
     }
-    return evaluateApprovalPredicate(rule, call.arguments ?: {});
+    // The predicate shares the tool's signature, so it is called with the same input as the tool.
+    return evaluateApprovalPredicate(rule, agent.toolStore.toCallerInput(call.name, call.arguments ?: {}));
 }
 
 # Invokes a function-valued approval predicate the way a tool is invoked: the proposed call's
@@ -726,15 +727,13 @@ isolated function run(Agent agent, string instruction, string|Prompt query, int 
                 sessionId = sessionId
         );
     }
-    ChatMessage[] history = (prevHistory is ChatMessage[]) ? [...prevHistory] : [];
+    // The model always receives the current system prompt once, first. A custom memory may store the
+    // conversation without a system message, or, if it only appends updates, with the system message of
+    // each turn in the middle of the history, so any stored system message is dropped.
     ChatSystemMessage systemMessage = {role: SYSTEM, content: instruction};
-    if history.length() > 0 {
-        ChatMessage firstMessage = history[0];
-        if firstMessage is ChatSystemMessage && instruction != toString(firstMessage.content) {
-            history[0] = systemMessage;
-        }
-    } else {
-        history.unshift(systemMessage);
+    ChatMessage[] history = [systemMessage];
+    if prevHistory is ChatMessage[] {
+        history.push(...prevHistory.filter(message => message !is ChatSystemMessage));
     }
     ChatUserMessage userMessage = {role: USER, content: query};
     history.push(userMessage);
@@ -1098,7 +1097,9 @@ isolated function collectToolCalls(ExecutionStep[] steps) returns FunctionCall[]
     where llmResponse is FunctionCall
     select llmResponse;
 
-isolated function getObservationString(anydata|error observation) returns string {
+isolated function getObservationString(anydata|error toolResult) returns string {
+    // Both the model's history and the trace output come from here, so they show the same unwrapped result.
+    anydata|error observation = toolResult is error ? toolResult : unwrapMcpToolResult(toolResult);
     if observation is () {
         return "Tool didn't return anything. Probably it is successful. Should we verify using another tool?";
     } else if observation is error {

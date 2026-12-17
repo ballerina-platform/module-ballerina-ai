@@ -19,6 +19,7 @@
 package io.ballerina.stdlib.ai.compiler;
 
 import io.ballerina.projects.DiagnosticResult;
+import io.ballerina.projects.PackageCompilation;
 import io.ballerina.projects.ProjectEnvironmentBuilder;
 import io.ballerina.projects.directory.BuildProject;
 import io.ballerina.projects.environment.Environment;
@@ -42,9 +43,16 @@ import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.CO
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_APPROVAL_PREDICATE_SIGNATURE;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_AGENT_ID_AUTH_CONFIG;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_AUTH_CONFIG;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_HEADERS_PARAMETER_TYPE;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_PAYLOAD_PARAMETER_TYPE;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_RESOURCE_PARAMETER_COUNT;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_RESOURCE_RETURN_TYPE;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_RETURN_TYPE_IN_TOOL;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.MISSING_CHAT_RESOURCE;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.MISSING_PAYLOAD_ANNOTATION;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.PARAMETER_IS_NOT_A_SUBTYPE_OF_ANYDATA;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.UNABLE_TO_GENERATE_SCHEMA_FOR_FUNCTION;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.UNSUPPORTED_RESOURCE;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.XML_PARAMETER_NOT_SUPPORTED_BY_TOOL;
 
 /**
@@ -197,6 +205,17 @@ public class AiToolValidationTest {
         assertErrorMessage(diagnostic, message, 30, 11);
     }
 
+    @Test(description = "Test AgentTool auth annotation validation on an mcp.v2 tool")
+    public void testMcpV2AgentToolAnnotationAuth() {
+        String packagePath = "11_mcp_v2_tool_with_scope_annotation";
+        DiagnosticResult diagnosticResult = getDiagnosticResult(packagePath);
+        Assert.assertEquals(diagnosticResult.errorCount(), 1);
+
+        Diagnostic diagnostic = diagnosticResult.errors().iterator().next();
+        String message = getErrorMessage(INVALID_AUTH_CONFIG);
+        assertErrorMessage(diagnostic, message, 30, 11);
+    }
+
     @Test(description = "Test invalid requiresApproval predicate signature validation")
     public void testInvalidApprovalPredicateValidation() {
         String packagePath = "09_tool_with_invalid_approval_predicate";
@@ -216,10 +235,92 @@ public class AiToolValidationTest {
                 messages.toString());
     }
 
+    @Test(description = "Test chat service resource validation: a missing `chat` resource, a wrong parameter "
+            + "count, a missing `@http:Payload`, a wrong `http:Headers` type, an unsupported resource, a payload "
+            + "type that can't hold the dispatcher's value, and a return type that can't hold the response")
+    public void testChatServiceResourceValidation() {
+        String packagePath = "10_chat_service_resource_validation";
+        // `ChatResourceValidationTask` is a `CodeAnalyzer` task (like `OpenAPIGenerator`/`EndpointExportTask`),
+        // not a `CodeModifier` one, so its diagnostics only surface on `getCompilation()`, not on
+        // `getDiagnosticResult`'s own `runCodeGenAndModifyPlugins()` return value.
+        DiagnosticResult diagnosticResult = getFullDiagnosticResult(packagePath);
+        Assert.assertEquals(diagnosticResult.errorCount(), 15, diagnosticResult.errors().toString());
+        Assert.assertEquals(diagnosticResult.warningCount(), 0);
+
+        Iterator<Diagnostic> diagnosticIterator = diagnosticResult.errors().iterator();
+        Diagnostic diagnostic = diagnosticIterator.next();
+        String message = getErrorMessage(MISSING_CHAT_RESOURCE);
+        assertErrorMessage(diagnostic, message, 44, 1);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(INVALID_RESOURCE_PARAMETER_COUNT, "post chat", 3);
+        assertErrorMessage(diagnostic, message, 53, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(INVALID_RESOURCE_PARAMETER_COUNT, "post decision", 3);
+        assertErrorMessage(diagnostic, message, 58, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(INVALID_RESOURCE_PARAMETER_COUNT, "post chat", 0);
+        assertErrorMessage(diagnostic, message, 67, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(INVALID_RESOURCE_PARAMETER_COUNT, "post decision", 0);
+        assertErrorMessage(diagnostic, message, 71, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(MISSING_PAYLOAD_ANNOTATION, "post chat");
+        assertErrorMessage(diagnostic, message, 79, 51);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(INVALID_HEADERS_PARAMETER_TYPE, "post chat", "string");
+        assertErrorMessage(diagnostic, message, 87, 81);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(UNSUPPORTED_RESOURCE, "post extra");
+        assertErrorMessage(diagnostic, message, 100, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(UNSUPPORTED_RESOURCE, "get health");
+        assertErrorMessage(diagnostic, message, 104, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(UNSUPPORTED_RESOURCE, "get [string id]");
+        assertErrorMessage(diagnostic, message, 108, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(UNSUPPORTED_RESOURCE, "get chat");
+        assertErrorMessage(diagnostic, message, 112, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(UNSUPPORTED_RESOURCE, "post chat/history");
+        assertErrorMessage(diagnostic, message, 116, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(UNSUPPORTED_RESOURCE, "post decision/[string id]");
+        assertErrorMessage(diagnostic, message, 120, 5);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(INVALID_PAYLOAD_PARAMETER_TYPE, "post chat", "ChatReqMessage", "string");
+        assertErrorMessage(diagnostic, message, 128, 54);
+
+        diagnostic = diagnosticIterator.next();
+        message = getErrorMessage(INVALID_RESOURCE_RETURN_TYPE, "post chat", "string");
+        assertErrorMessage(diagnostic, message, 136, 23);
+    }
+
     private DiagnosticResult getDiagnosticResult(String path) {
         Path projectDirPath = RESOURCE_DIRECTORY.resolve(path);
         BuildProject project = BuildProject.load(getEnvironmentBuilder(), projectDirPath);
         return project.currentPackage().runCodeGenAndModifyPlugins();
+    }
+
+    private DiagnosticResult getFullDiagnosticResult(String path) {
+        Path projectDirPath = RESOURCE_DIRECTORY.resolve(path);
+        BuildProject project = BuildProject.load(getEnvironmentBuilder(), projectDirPath);
+        project.currentPackage().runCodeGenAndModifyPlugins();
+        PackageCompilation compilation = project.currentPackage().getCompilation();
+        return compilation.diagnosticResult();
     }
 
     private static ProjectEnvironmentBuilder getEnvironmentBuilder() {

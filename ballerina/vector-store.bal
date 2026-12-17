@@ -117,7 +117,7 @@ public distinct isolated class InMemoryVectorStore {
                 stream<VectorMatch, Error?> matchStream = from InMemoryVectorEntry entry in self.entries
                     let float similarity = self.calculateSimilarity(<Vector>query.embedding.clone(), <Vector>entry.embedding)
                     where check entryMatchesFilters(entry, metadataFilters)
-                    order by similarity descending
+                    order by self.rank(similarity) descending
                     select {
                         chunk: entry.chunk.cloneReadOnly(),
                         embedding: entry.embedding.cloneReadOnly(),
@@ -128,7 +128,7 @@ public distinct isolated class InMemoryVectorStore {
             }
             stream<VectorMatch, Error?> matchStream = from InMemoryVectorEntry entry in self.entries
                 let float similarity = self.calculateSimilarity(<Vector>query.embedding.clone(), <Vector>entry.embedding)
-                order by similarity descending
+                order by self.rank(similarity) descending
                 select {
                     chunk: entry.chunk,
                     embedding: entry.embedding,
@@ -152,6 +152,11 @@ public distinct isolated class InMemoryVectorStore {
             select entry;
     }
 
+    // Ranks a score so that the closest match ranks highest: the Euclidean score is a distance, where a
+    // smaller value is closer, while the other metrics score a closer match higher.
+    private isolated function rank(float score) returns float =>
+        self.similarityMetric == EUCLIDEAN ? -score : score;
+
     private isolated function calculateSimilarity(Vector queryEmbedding, Vector entryEmbedding) returns float {
         match self.similarityMetric {
             COSINE => {
@@ -171,21 +176,19 @@ public distinct isolated class InMemoryVectorStore {
     # Remove entries that matches the given reference identifiers.
     #
     # + ids - The reference identifiers of vector entries to delete
-    # + return - `ai:Error` if the reference ID is not found, otherwise `nil`
+    # + return - `ai:Error` if a reference ID is not found, in which case no entry is deleted, otherwise `nil`
     public isolated function delete(string|string[] ids) returns Error? {
-        if ids is string {
-            check self.deleteEntry(ids);
-            return;
-        }
-        _ = ids.'map(id => check self.deleteEntry(id));
-    }
-
-    private isolated function deleteEntry(string id) returns Error? {
+        final readonly & string[] idsToDelete = ids is string[] ? ids.cloneReadOnly() : [ids];
         lock {
-            if !self.entries.hasKey(id) {
-                return error Error(string `Vector entry with reference id '${id}' not found`);
+            foreach string id in idsToDelete {
+                if !self.entries.hasKey(id) {
+                    return error Error(string `Vector entry with reference id '${id}' not found`);
+                }
             }
-            _ = self.entries.remove(id);
+            foreach string id in idsToDelete {
+                // A repeated id has already been removed by its first occurrence.
+                _ = self.entries.removeIfHasKey(id);
+            }
         }
     }
 }

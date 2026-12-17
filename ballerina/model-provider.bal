@@ -252,7 +252,7 @@ public isolated distinct client class Wso2ModelProvider {
     # + tools - Tool definitions to be used for the tool call
     # + stop - Stop sequence to stop the completion
     # + return - Function to be called, chat response or an error in-case of failures
-    isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools, string? stop = ())
+    isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [], string? stop = ())
     returns ChatAssistantMessage|Error {
         observe:ChatSpan span = observe:createChatSpan(WSO2_DEFAULT_MODEL);
         span.addProvider("WSO2");
@@ -268,7 +268,7 @@ public isolated distinct client class Wso2ModelProvider {
             temperature: self.temperature
         };
         if tools.length() > 0 {
-            request.functions = tools;
+            request.tools = self.mapToChatCompletionTools(tools);
             span.addTools(tools);
         }
         intelligence:CreateChatCompletionResponse|error response = self.llmClient->/chat/completions.post(request, headers = {
@@ -276,7 +276,7 @@ public isolated distinct client class Wso2ModelProvider {
             "x-usage-context": WSO2_CHAT_USAGE_CONTEXT
         });
         if response is error {
-            Error err = error LlmConnectionError("Error while connecting to the model", response);
+            Error err = error LlmConnectionError(getConnectionErrorMessage(response), response);
             span.close(err);
             return err;
         }
@@ -305,18 +305,22 @@ public isolated distinct client class Wso2ModelProvider {
         }
 
         ChatAssistantMessage chatAssistantMessage = {role: ASSISTANT, content: message?.content};
-        intelligence:ChatCompletionFunctionCall? functionCall = message?.functionCall;
-        if functionCall is () {
+        intelligence:ChatCompletionMessageToolCall[]? toolCalls = message?.toolCalls;
+        if toolCalls is () || toolCalls.length() == 0 {
             span.addOutputMessages(chatAssistantMessage);
             span.close();
             return chatAssistantMessage;
         }
-        FunctionCall|Error toolCall = check self.mapToFunctionCall(functionCall);
-        if toolCall is Error {
-            span.close(toolCall);
-            return toolCall;
+        FunctionCall[] functionCalls = [];
+        foreach intelligence:ChatCompletionMessageToolCall toolCall in toolCalls {
+            FunctionCall|Error functionCall = self.mapToFunctionCall(toolCall);
+            if functionCall is Error {
+                span.close(functionCall);
+                return functionCall;
+            }
+            functionCalls.push(functionCall);
         }
-        chatAssistantMessage.toolCalls = [toolCall];
+        chatAssistantMessage.toolCalls = functionCalls;
         span.addOutputType(observe:TEXT);
         span.addOutputMessages(chatAssistantMessage);
         span.close();
@@ -410,15 +414,23 @@ public isolated distinct client class Wso2ModelProvider {
             return [self.mapUserOrSystemMessage(messages)];
         }
         intelligence:ChatCompletionRequestMessage[] chatCompletionRequestMessages = [];
+        int nextToolResultIndex = 0;
         foreach ChatMessage message in messages {
             if message is ChatAssistantMessage {
                 intelligence:ChatCompletionRequestMessage assistantMessage = {role: ASSISTANT};
                 FunctionCall[]? toolCalls = message.toolCalls;
                 if toolCalls is FunctionCall[] && toolCalls.length() > 0 {
-                    assistantMessage["function_call"] = {
-                        name: toolCalls[0].name,
-                        arguments: toolCalls[0].arguments.toJsonString()
-                    };
+                    nextToolResultIndex = 0;
+                    assistantMessage["tool_calls"] =
+                        from [int, FunctionCall] [index, toolCall] in toolCalls.enumerate()
+                        select {
+                            id: toolCall.id ?: string `${toolCall.name}-${index}`,
+                            'type: "function",
+                            'function: {
+                                name: toolCall.name,
+                                arguments: toolCall.arguments.toJsonString()
+                            }
+                        };
                 }
                 if message?.content is string {
                     assistantMessage["content"] = message?.content;
@@ -434,17 +446,35 @@ public isolated distinct client class Wso2ModelProvider {
                 chatCompletionRequestMessages.push(transformedMessage);
                 continue;
             }
-            chatCompletionRequestMessages.push(message);
+            string toolCallId = message.id ?: string `${message.name}-${nextToolResultIndex}`;
+            nextToolResultIndex += 1;
+            chatCompletionRequestMessages.push({
+                role: "tool",
+                "tool_call_id": toolCallId,
+                "content": message.content ?: ""
+            });
         }
         return chatCompletionRequestMessages;
     }
 
-    private isolated function mapToFunctionCall(intelligence:ChatCompletionFunctionCall functionCall)
+    private isolated function mapToChatCompletionTools(ChatCompletionFunctions[] tools)
+    returns intelligence:ChatCompletionTool[] =>
+        from ChatCompletionFunctions tool in tools
+        select {
+            'type: "function",
+            'function: {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters ?: {"type": "object", "properties": {}}
+            }
+        };
+
+    private isolated function mapToFunctionCall(intelligence:ChatCompletionMessageToolCall toolCall)
     returns FunctionCall|LlmError {
         do {
-            json jsonArgs = check functionCall.arguments.fromJsonString();
+            json jsonArgs = check toolCall.'function.arguments.fromJsonString();
             map<json>? arguments = check jsonArgs.cloneWithType();
-            return {name: functionCall.name, arguments};
+            return {name: toolCall.'function.name, arguments, id: toolCall.id};
         } on fail error e {
             return error LlmError("Invalid or malformed arguments received in function call response.", e);
         }
@@ -710,4 +740,33 @@ isolated function convertMessageToJson(ChatMessage[]|ChatMessage messages) retur
     }
     return messages !is ChatUserMessage|ChatSystemMessage ? messages :
         {role: messages.role, content: getChatMessageStringContent(messages.content), name: messages.name};
+}
+
+# Builds the message of an `LlmConnectionError`, appending the provider's own error message (e.g. a
+# context length or token expiry error) when the model responded with an error status.
+#
+# + err - The error returned by the model client
+# + return - The connection error message
+isolated function getConnectionErrorMessage(error err) returns string {
+    string message = "Error while connecting to the model";
+    if err !is http:ApplicationResponseError {
+        return message;
+    }
+    anydata body = err.detail().body;
+    if body is () {
+        return message;
+    }
+    // OpenAI-compatible providers wrap the reason in `{"error": {"message": ...}}`; any other body is
+    // appended as is, so the reason is not lost for a provider using a different shape.
+    if body is map<json> && body["error"] is map<json> {
+        json providerMessage = (<map<json>>body["error"])["message"];
+        if providerMessage is string && providerMessage != "" {
+            return string `${message}: ${providerMessage}`;
+        }
+    }
+    string|error bodyText = body is byte[] ? string:fromBytes(body) : body is string ? body : body.toJsonString();
+    if bodyText is error || bodyText.trim() == "" {
+        return message;
+    }
+    return string `${message}: ${bodyText.trim()}`;
 }

@@ -4,6 +4,63 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ## [Unreleased]
 
+### Added
+- [Add `A2aToolKit` to expose a remote A2A agent as a single tool for an agent](https://github.com/ballerina-platform/ballerina-library/issues/9912)
+
+### Fixed
+- [Fix `ShortTermMemory` Trimming Separating Tool Results from Their Tool Calls](https://github.com/ballerina-platform/ballerina-library/issues/9723)
+
+
+## [1.17.0] - 2026-11-11
+
+### Added
+- [Support MCP Servers on Spec Version `2026-07-28` through `mcp` 1.5.0](https://github.com/ballerina-platform/ballerina-library/issues/9647)
+  - `ai:getPermittedMcpToolConfigs` also accepts the `ballerina/mcp.v2` `StreamableHttpClient`, which uses the
+    modern protocol when the server offers it and the legacy handshake otherwise, and an `mcp.v2` `Implementation`.
+    Its tool dispatchers use the `mcp.v2` `CallToolParams` and `CallToolResult`, and take `Scopes` in `@ai:AgentTool` auth
+
+### Deprecated
+- [Deprecate `ai:McpToolKit` in Favour of Custom Toolkits on the `mcp.v2` Client](https://github.com/ballerina-platform/ballerina-library/issues/9647)
+
+### Fixed
+- [Fix Agents Passing the Entire MCP `CallToolResult` to the Model](https://github.com/ballerina-platform/ballerina-library/issues/9648)
+  - The model gets only the result's content as a string. Binary content becomes a marker such as `[image: image/png]`,
+    and `structuredContent` is used only when there is no content
+- [Fix `InMemoryVectorStore.delete` with an Array Panicking on an Unknown Id](https://github.com/wso2/product-integrator/issues/2902)
+- [Fix `InMemoryVectorStore` Returning the Farthest Matches First with `EUCLIDEAN`](https://github.com/wso2/product-integrator/issues/2901)
+- [Fix AUTO Chunking Ignoring `.htm` Files and Upper-Case Extensions](https://github.com/wso2/product-integrator/issues/2900)
+- [Fix `TextDataLoader` Rejecting Files with Upper-Case Extensions](https://github.com/wso2/product-integrator/issues/2899)
+- [Fix `ShortTermMemory` Summarization Exceeding the Memory Capacity](https://github.com/wso2/product-integrator/issues/2898)
+- [Fix `ShortTermMemory` Batch Trimming Panicking and Losing the Stored History](https://github.com/wso2/product-integrator/issues/2897)
+- [Fix Agent Runs Failing When a Custom `Memory` Returns History Without a System Message](https://github.com/wso2/product-integrator/issues/2896)
+- [Fix AI Spans That Close Successfully Not Being Removed from the Current-Span Registry](https://github.com/wso2/product-integrator/issues/2895)
+- [Respond with 404 When the Attached Chat Service Lacks the Requested Resource](https://github.com/wso2/product-integrator/issues/2894)
+- [Fix the `SENTENCE` Strategy of `MarkdownChunker` and `HtmlChunker` Not Splitting at Sentences](https://github.com/wso2/product-integrator/issues/2893)
+- [Fix `MarkdownChunker` Never Splitting on Horizontal Rules](https://github.com/wso2/product-integrator/issues/2892)
+- [Fix `Context.getWithType` Returning the Stored Value Instead of a Copy](https://github.com/wso2/product-integrator/issues/2891)
+- [Default the `tools` Parameter of `Wso2ModelProvider.chat` to an Empty Array](https://github.com/wso2/product-integrator/issues/2903)
+
+
+## [1.16.1] - 2026-10-23
+
+### Fixed
+- [Fix `requiresApproval` Being Ignored on MCP Tools](https://github.com/ballerina-platform/ballerina-library/issues/9291)
+- [Surface the Model Error in the Message of a Failed Agent Run](https://github.com/wso2/product-integrator/issues/1036)
+- [Fix `Wso2ModelProvider` Not Supporting Parallel Tool Calls](https://github.com/wso2/product-integrator/issues/2802)
+- [Report a Compilation Error for an Unsupported Resource on an `ai:Listener` Service](https://github.com/wso2/product-integrator/issues/2579)
+  - **Breaking:** A resource other than `post chat` or `post decision` on a service attached to an `ai:Listener` is now a compilation error instead of a warning. Such a resource has always returned 404 since 1.14.0, so no working endpoint is lost. Move any other endpoint (e.g. `/health`) to an `http:Service` attached to the `http:Listener` passed as `listenOn`.
+- [Fix the `entrypoint.service.name` Trace Attribute Naming an Internal Service for a Chat Service](https://github.com/wso2/product-integrator/issues/2298)
+
+
+## [1.16.0] - 2026-10-09
+
+### Added
+- [Add header support to a chat service](https://github.com/ballerina-platform/ballerina-library/issues/9272)
+- Validate the shape of a `chat`/`decision` resource through the compiler plugin: a service attached to an
+  `ai:Listener` must declare `chat`, each of `chat`/`decision` must declare the payload (with `@http:Payload`)
+  optionally followed by `http:Headers`, and any other resource on that service is flagged, since
+  `ai:ChatService` no longer enforces any of this at the type level
+
 ### Fixed
 - [Fix AI Agent Chat Services Not Being Exported with the `--export-endpoints` Build Option](https://github.com/wso2/product-integrator/issues/2572)
 
