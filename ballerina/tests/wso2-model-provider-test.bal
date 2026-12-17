@@ -39,6 +39,8 @@ const string TRIGGER_PROVIDER_ERROR = "trigger-provider-error";
 const string TRIGGER_IMAGE_PROMPT = "trigger-image-prompt";
 const MOCK_PROVIDER_ERROR_MESSAGE = "provider failed";
 const MOCK_IMAGE_URL = "https://example.com/cat.png";
+const string TRIGGER_ECHO_STREAM_REQUEST = "trigger-echo-stream-request";
+const string TRIGGER_SINGLE_TOOL_CALL = "trigger-single-tool-call";
 
 // Streams the SSE events collected in `events` one at a time and records whether it was closed.
 // With `dropConnection`, returns an error once the events run out, as a dropped connection would.
@@ -93,18 +95,52 @@ function mockTextStreamEvents() returns http:SseEvent[] => [
     {data: "[DONE]"}
 ];
 
-// Splits a `searchFunction({"query":"test"})` call's name and arguments across a few deltas.
-function mockFunctionCallStreamEvents() returns http:SseEvent[] => [
+// Wraps a `tool_calls` delta in a chunk of the tool-call stream.
+function toolCallDelta(string toolCalls) returns http:SseEvent =>
+    {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{"tool_calls":${toolCalls}}}]}`};
+
+// Splits a `searchFunction({"query":"test"})` call's name and arguments across a few deltas, in the
+// `tool_calls` format: the first fragment carries the call's `index`, `id`, `type` and `name`, and
+// later fragments only the `index` and an `arguments` fragment.
+function mockToolCallStreamEvents() returns http:SseEvent[] => [
     {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{"role":"assistant","content":null}}]}`},
-    {
-        data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,` +
-            string `"delta":{"function_call":{"name":"searchFunction","arguments":""}}}]}`
-    },
-    {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{"function_call":{"arguments":"{\"query\":"}}}]}`},
-    {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{"function_call":{"arguments":"\"test\"}"}}}]}`},
-    {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{},"finish_reason":"function_call"}]}`},
+    toolCallDelta(string `[{"index":0,"id":"call_search","type":"function","function":{"name":"searchFunction","arguments":""}}]`),
+    toolCallDelta(string `[{"index":0,"function":{"arguments":"{\"query\":"}}]`),
+    toolCallDelta(string `[{"index":0,"function":{"arguments":"\"test\"}"}}]`),
+    {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`},
     {data: "[DONE]"}
 ];
+
+// Streams two parallel calls, `searchFunction({"query":"test"})` and `getWeather({"city":"London"})`,
+// with their fragments interleaved, after an Azure-style prompt-filter event that has no choices.
+function mockParallelToolCallStreamEvents() returns http:SseEvent[] => [
+    {data: string `{"id":"","choices":[],"prompt_filter_results":[{"prompt_index":0,"content_filter_results":{}}]}`},
+    {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{"role":"assistant","content":null}}]}`},
+    toolCallDelta(string `[{"index":0,"id":"call_search","type":"function","function":{"name":"searchFunction","arguments":""}}]`),
+    toolCallDelta(string `[{"index":1,"id":"call_weather","type":"function","function":{"name":"getWeather","arguments":""}}]`),
+    toolCallDelta(string `[{"index":0,"function":{"arguments":"{\"query\":"}}]`),
+    toolCallDelta(string `[{"index":1,"function":{"arguments":"{\"city\":"}}]`),
+    toolCallDelta(string `[{"index":1,"function":{"arguments":"\"London\"}"}}]`),
+    toolCallDelta(string `[{"index":0,"function":{"arguments":"\"test\"}"}}]`),
+    {data: string `{"id":"${MOCK_STREAM_TOOL_ID}","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`},
+    {data: "[DONE]"}
+];
+
+// Streams a single content chunk carrying a JSON summary of the request, so tests can check what was sent.
+function mockEchoStreamEvents(json payload, string? product, string? usageContext) returns http:SseEvent[] {
+    json summary = {
+        'stream: checkpanic payload.'stream,
+        tools: payload.tools is error ? () : checkpanic payload.tools,
+        functions: payload.functions is error ? () : checkpanic payload.functions,
+        stop: payload.stop is error ? () : checkpanic payload.stop,
+        temperature: payload.temperature is error ? () : checkpanic payload.temperature,
+        messages: payload.messages is error ? () : checkpanic payload.messages,
+        product,
+        usageContext
+    };
+    json chunk = {id: "chatcmpl-echo", choices: [{index: 0, delta: {content: summary.toJsonString()}, finish_reason: "stop"}]};
+    return [{data: chunk.toJsonString()}, {data: "[DONE]"}];
+}
 
 // A well-formed content chunk followed by a payload that is not valid JSON.
 function mockMalformedStreamEvents() returns http:SseEvent[] => [
@@ -131,7 +167,9 @@ function mockProviderErrorStreamEvents() returns http:SseEvent[] => [
 // unless it also carries an image content part.
 service on new http:Listener(MOCK_CHAT_PORT) {
 
-    resource function post chat/completions(@http:Payload json payload, @http:Header string Authorization)
+    resource function post chat/completions(@http:Payload json payload, @http:Header string Authorization,
+            @http:Header {name: "x-product"} string? product = (),
+            @http:Header {name: "x-usage-context"} string? usageContext = ())
     returns json|stream<http:SseEvent, error?>|http:BadRequest|http:Unauthorized|http:InternalServerError|error {
         if Authorization == "Bearer context-overflow-token" {
             return <http:BadRequest>{
@@ -166,9 +204,12 @@ service on new http:Listener(MOCK_CHAT_PORT) {
             }
             json|error streamTools = payload.tools;
             boolean hasTools = streamTools is json[] && streamTools.length() > 0;
-            http:SseEvent[] events = messagesText.includes(TRIGGER_MALFORMED_CHUNK) ? mockMalformedStreamEvents()
+            http:SseEvent[] events = messagesText.includes(TRIGGER_ECHO_STREAM_REQUEST)
+                ? mockEchoStreamEvents(payload, product, usageContext)
+                : messagesText.includes(TRIGGER_MALFORMED_CHUNK) ? mockMalformedStreamEvents()
                 : messagesText.includes(TRIGGER_PROVIDER_ERROR) ? mockProviderErrorStreamEvents()
-                : hasTools ? mockFunctionCallStreamEvents() : mockTextStreamEvents();
+                : hasTools && messagesText.includes(TRIGGER_SINGLE_TOOL_CALL) ? mockToolCallStreamEvents()
+                : hasTools ? mockParallelToolCallStreamEvents() : mockTextStreamEvents();
             return new stream<http:SseEvent, error?>(new MockSseEventIterator(events));
         }
         json[] messages = check payload.messages.ensureType();
@@ -760,7 +801,7 @@ function testWso2ModelProviderChatAsStreamWithUserMessage() returns error? {
 function testWso2ModelProviderChatAsStreamWithTools() returns error? {
     Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "test-token");
     stream<ChatMessageChunk, Error?> chunkStream =
-        check provider->chatAsStream({role: USER, content: "Search for test"}, searchTools());
+        check provider->chatAsStream({role: USER, content: "Search for test " + TRIGGER_SINGLE_TOOL_CALL}, searchTools());
     ChatMessageChunk[] chunks = check collectChunks(chunkStream);
 
     // The role-only opening delta is skipped; three tool-call fragments and a finish chunk remain.
@@ -777,8 +818,8 @@ function testWso2ModelProviderChatAsStreamWithTools() returns error? {
     }
     test:assertEquals(fragments.length(), 3);
 
-    // `name` is sent only on the first fragment; `arguments` are passed through as raw fragments.
-    ToolCallChunk expectedFirst = {index: 0, name: "searchFunction", arguments: ""};
+    // `id` and `name` are sent only on the first fragment; `arguments` are passed through as raw fragments.
+    ToolCallChunk expectedFirst = {index: 0, id: "call_search", name: "searchFunction", arguments: ""};
     test:assertEquals(fragments[0], expectedFirst);
     ToolCallChunk expectedSecond = {index: 0, arguments: "{\"query\":"};
     test:assertEquals(fragments[1], expectedSecond);
@@ -1038,12 +1079,12 @@ function testWso2ChatStreamOutputMessage() returns error? {
 
     // Tool-call fragments are joined into a single function call with parsed arguments.
     [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [toolStream, toolIterator] =
-        newChunkStream(new (mockFunctionCallStreamEvents()));
+        newChunkStream(new (mockToolCallStreamEvents()));
     _ = check collectChunks(toolStream);
     ChatAssistantMessage expected = {
         role: ASSISTANT,
         content: (),
-        toolCalls: [{name: "searchFunction", arguments: {"query": "test"}}]
+        toolCalls: [{name: "searchFunction", arguments: {"query": "test"}, id: "call_search"}]
     };
     test:assertEquals(toolIterator.outputMessage(), expected);
 
@@ -1089,4 +1130,334 @@ function testWso2ModelProviderGenerateAsStreamWithDocuments() returns error? {
     AudioDocument audioDocument = {content: "https://example.com/talk.mp3"};
     stream<string, Error?>|Error result = provider->generateAsStream(`Transcribe ${audioDocument}`);
     test:assertTrue(result is Error, "Expected an error for an unsupported document type");
+}
+
+// ---- tool_calls streaming: parallel calls, request shape, round trip ------------------------------
+
+type AssembledToolCall record {|
+    int index;
+    string? id;
+    string name;
+    string arguments;
+|};
+
+// Rebuilds the assistant message from a chunk stream the way a caller would: content fragments are
+// concatenated and tool-call fragments are grouped by `index`.
+function assembleAssistantMessage(ChatMessageChunk[] chunks) returns ChatAssistantMessage|error {
+    string content = "";
+    map<AssembledToolCall> calls = {};
+    foreach ChatMessageChunk chunk in chunks {
+        content += chunk.content ?: "";
+        foreach ToolCallChunk fragment in chunk.toolCalls ?: [] {
+            string key = fragment.index.toString();
+            AssembledToolCall call = calls[key] ?: {index: fragment.index, id: (), name: "", arguments: ""};
+            call.id = fragment?.id ?: call.id;
+            call.name = fragment?.name ?: call.name;
+            call.arguments += fragment?.arguments ?: "";
+            calls[key] = call;
+        }
+    }
+    FunctionCall[] toolCalls = [];
+    foreach AssembledToolCall call in from AssembledToolCall c in calls.toArray() order by c.index ascending select c {
+        FunctionCall functionCall = {name: call.name, arguments: check call.arguments.fromJsonStringWithType()};
+        string? id = call.id;
+        if id is string {
+            functionCall.id = id;
+        }
+        toolCalls.push(functionCall);
+    }
+    return {role: ASSISTANT, content: content == "" ? () : content, toolCalls: toolCalls.length() > 0 ? toolCalls : ()};
+}
+
+function weatherAndSearchTools() returns ChatCompletionFunctions[] => [
+    ...searchTools(),
+    {
+        name: "getWeather",
+        description: "Get the weather for a city",
+        parameters: {'type: "object", properties: {city: {'type: "string"}}}
+    }
+];
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderChatAsStreamWithParallelToolCalls() returns error? {
+    Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "test-token");
+    stream<ChatMessageChunk, Error?> chunkStream = check provider->chatAsStream(
+        {role: USER, content: "Search for test and get the weather in London"}, weatherAndSearchTools());
+    ChatMessageChunk[] chunks = check collectChunks(chunkStream);
+
+    // The prompt-filter event and the role-only delta are skipped: six fragments and a finish chunk remain.
+    test:assertEquals(chunks.length(), 7);
+    ToolCallChunk[] fragments = [];
+    foreach ChatMessageChunk chunk in chunks {
+        test:assertEquals(chunk.id, MOCK_STREAM_TOOL_ID);
+        test:assertEquals(chunk.content, ());
+        ToolCallChunk[] chunkToolCalls = chunk.toolCalls ?: [];
+        fragments.push(...chunkToolCalls);
+    }
+    test:assertEquals(fragments, [
+        {index: 0, id: "call_search", name: "searchFunction", arguments: ""},
+        {index: 1, id: "call_weather", name: "getWeather", arguments: ""},
+        {index: 0, arguments: "{\"query\":"},
+        {index: 1, arguments: "{\"city\":"},
+        {index: 1, arguments: "\"London\"}"},
+        {index: 0, arguments: "\"test\"}"}
+    ]);
+    test:assertEquals(chunks[6].finishReason, TOOL_CALLS);
+
+    // The fragments assemble into the same function calls that `chat` returns for this request.
+    ChatAssistantMessage assembled = check assembleAssistantMessage(chunks);
+    ChatAssistantMessage fromChat = check provider->chat(
+        {role: USER, content: "Search for test and get the weather in London"}, weatherAndSearchTools());
+    test:assertEquals(assembled.toolCalls, fromChat.toolCalls);
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ChatStreamOutputMessageWithParallelToolCalls() returns error? {
+    [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [toolStream, iterator] =
+        newChunkStream(new (mockParallelToolCallStreamEvents()));
+    _ = check collectChunks(toolStream);
+    // The span output lists every call, ordered by index, with its id.
+    test:assertEquals(iterator.outputMessage(), {
+        role: ASSISTANT,
+        content: (),
+        toolCalls: [
+            {name: "searchFunction", arguments: {"query": "test"}, id: "call_search"},
+            {name: "getWeather", arguments: {"city": "London"}, id: "call_weather"}
+        ]
+    });
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderChatAsStreamSendsToolsApiRequest() returns error? {
+    Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "test-token", temperature = 0.3d);
+    ChatCompletionFunctions[] tools = [...searchTools(), {name: "getTime", description: "Get the current time"}];
+    stream<ChatMessageChunk, Error?> chunkStream =
+        check provider->chatAsStream({role: USER, content: TRIGGER_ECHO_STREAM_REQUEST}, tools, stop = "END");
+    ChatAssistantMessage echoed = check assembleAssistantMessage(check collectChunks(chunkStream));
+    map<json> sent = check (check (echoed.content ?: "").fromJsonString()).ensureType();
+
+    test:assertEquals(sent["stream"], true);
+    test:assertEquals(sent["functions"], (), "The legacy `functions` field must not be sent");
+    test:assertEquals(sent["stop"], "END");
+    test:assertEquals(sent["temperature"], 0.3d);
+    test:assertEquals(sent["product"], "bi");
+    test:assertEquals(sent["usageContext"], "model_provider_chat");
+    test:assertEquals(sent["tools"], [
+        {
+            'type: "function",
+            'function: {
+                name: "searchFunction",
+                description: "Search for information",
+                parameters: {'type: "object", properties: {query: {'type: "string"}}}
+            }
+        },
+        {
+            'type: "function",
+            'function: {name: "getTime", description: "Get the current time", parameters: {'type: "object", properties: {}}}
+        }
+    ]);
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderChatAsStreamWithoutToolsSendsNoTools() returns error? {
+    Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "test-token");
+    stream<ChatMessageChunk, Error?> chunkStream =
+        check provider->chatAsStream({role: USER, content: TRIGGER_ECHO_STREAM_REQUEST});
+    ChatAssistantMessage echoed = check assembleAssistantMessage(check collectChunks(chunkStream));
+    map<json> sent = check (check (echoed.content ?: "").fromJsonString()).ensureType();
+    test:assertEquals(sent["tools"], ());
+    test:assertEquals(sent["functions"], ());
+    test:assertEquals(sent["stop"], ());
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderChatAsStreamSendsToolCallHistory() returns error? {
+    Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "test-token");
+    ChatMessage[] messages = [
+        {role: USER, content: "Search for test and get the weather in London"},
+        {
+            role: ASSISTANT,
+            toolCalls: [
+                {name: "searchFunction", arguments: {query: "test"}, id: "call_search"},
+                {name: "getWeather", arguments: {city: "London"}, id: "call_weather"}
+            ]
+        },
+        {role: FUNCTION, name: "searchFunction", content: "search result", id: "call_search"},
+        {role: FUNCTION, name: "getWeather", content: "sunny", id: "call_weather"},
+        {role: USER, content: TRIGGER_ECHO_STREAM_REQUEST}
+    ];
+    stream<ChatMessageChunk, Error?> chunkStream = check provider->chatAsStream(messages);
+    ChatAssistantMessage echoed = check assembleAssistantMessage(check collectChunks(chunkStream));
+    map<json> sent = check (check (echoed.content ?: "").fromJsonString()).ensureType();
+    json[] sentMessages = check sent["messages"].ensureType();
+    test:assertEquals(sentMessages[1], {
+        role: "assistant",
+        tool_calls: [
+            {id: "call_search", 'type: "function", 'function: {name: "searchFunction", arguments: "{\"query\":\"test\"}"}},
+            {id: "call_weather", 'type: "function", 'function: {name: "getWeather", arguments: "{\"city\":\"London\"}"}}
+        ]
+    });
+    test:assertEquals(sentMessages[2], {role: "tool", tool_call_id: "call_search", content: "search result"});
+    test:assertEquals(sentMessages[3], {role: "tool", tool_call_id: "call_weather", content: "sunny"});
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderStreamedToolCallsRoundTrip() returns error? {
+    // A caller streams the tool calls, runs the tools, and sends the results back with the streamed
+    // ids: every tool result must answer a tool call id the model sent.
+    Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "test-token");
+    ChatUserMessage question = {role: USER, content: "Search for test and get the weather in London"};
+    stream<ChatMessageChunk, Error?> chunkStream = check provider->chatAsStream(question, weatherAndSearchTools());
+    ChatAssistantMessage assistant = check assembleAssistantMessage(check collectChunks(chunkStream));
+    FunctionCall[] calls = assistant.toolCalls ?: [];
+    test:assertEquals(calls.length(), 2);
+
+    ChatMessage[] history = [question, assistant];
+    foreach FunctionCall call in calls {
+        string id = check call.id.ensureType();
+        history.push({role: FUNCTION, name: call.name, content: call.name + " result", id});
+    }
+    // The mock echoes the request messages when the last message is a tool result.
+    ChatAssistantMessage answer = check provider->chat(history, weatherAndSearchTools());
+    json[] sentMessages = check (check (answer.content ?: "").fromJsonString()).ensureType();
+    test:assertEquals(sentMessages[2], {role: "tool", tool_call_id: "call_search", content: "searchFunction result"});
+    test:assertEquals(sentMessages[3], {role: "tool", tool_call_id: "call_weather", content: "getWeather result"});
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderChatAsStreamErrorIncludesProviderMessage() returns error? {
+    Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "context-overflow-token");
+    stream<ChatMessageChunk, Error?>|Error result = provider->chatAsStream({role: USER, content: "Hello"});
+    if result !is LlmConnectionError {
+        test:assertFail("Expected an LlmConnectionError");
+    }
+    test:assertEquals(result.message(), "Error while connecting to the model: " + MOCK_CONTEXT_LENGTH_ERROR);
+
+    Wso2ModelProvider expired = check new (MOCK_CHAT_URL, "expired-token");
+    stream<string, Error?>|Error generated = expired->generateAsStream(`Hello`);
+    if generated !is LlmConnectionError {
+        test:assertFail("Expected an LlmConnectionError");
+    }
+    test:assertEquals(generated.message(),
+        "Error while connecting to the model: {\"code\":\"900901\", \"description\":\"Invalid Credentials\"}");
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2StreamToolCallChunkMapping() {
+    // Each delta entry keeps its own index; only the fields that were sent are set.
+    ChatMessageChunk? mapped = mapWso2StreamChunk({
+        id: "c1",
+        choices: [
+            {
+                index: 0,
+                delta: {
+                    toolCalls: [
+                        {index: 0, id: "call_a", 'type: "function", 'function: {name: "a", arguments: ""}},
+                        {index: 1, id: "call_b", 'type: "function", 'function: {name: "b", arguments: "{}"}}
+                    ]
+                }
+            }
+        ]
+    });
+    ChatMessageChunk expected = {
+        id: "c1",
+        role: ASSISTANT,
+        toolCalls: [{index: 0, id: "call_a", name: "a", arguments: ""}, {index: 1, id: "call_b", name: "b", arguments: "{}"}]
+    };
+    test:assertEquals(mapped, expected);
+
+    // A missing index falls back to the entry's position; null and empty ids and names are left out.
+    ChatMessageChunk expectedFallback = {role: ASSISTANT, toolCalls: [{index: 0, arguments: "{"}, {index: 1, arguments: "}"}]};
+    test:assertEquals(mapWso2StreamChunk({
+        choices: [{delta: {toolCalls: [{id: (), 'function: {name: "", arguments: "{"}}, {'function: {arguments: "}"}}]}}]
+    }), expectedFallback);
+
+    // An empty tool_calls array carries nothing for the caller.
+    test:assertEquals(mapWso2StreamChunk({choices: [{delta: {toolCalls: []}}]}), ());
+
+    // Content and tool calls in the same delta are both kept.
+    ChatMessageChunk expectedMixed = {role: ASSISTANT, content: "Let me check.", toolCalls: [{index: 0, id: "call_a"}]};
+    test:assertEquals(mapWso2StreamChunk({choices: [{delta: {content: "Let me check.", toolCalls: [{index: 0, id: "call_a"}]}}]}),
+        expectedMixed);
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testStreamedToolCallsToFunctionCalls() {
+    test:assertEquals(toFunctionCalls([
+        {index: 2, id: "call_c", name: "c", arguments: "{\"x\":1}"},
+        {index: 0, id: "call_a", name: "a", arguments: ""},
+        {index: 1, name: "b", arguments: "{\"cut off"}
+    ]), [
+        // An empty argument string means no arguments.
+        {name: "a", arguments: {}, id: "call_a"},
+        // Arguments that are not a complete JSON object are left out; a call without an id has none.
+        {name: "b", arguments: ()},
+        {name: "c", arguments: {"x": 1}, id: "call_c"}
+    ]);
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderConcurrentStreams() returns error? {
+    Wso2ModelProvider provider = check new (MOCK_CHAT_URL, "test-token");
+    future<string|error>[] futures = [];
+    foreach int i in 0 ..< 8 {
+        future<string|error> f = start streamText(provider, i % 2 == 0);
+        futures.push(f);
+    }
+    foreach future<string|error> f in futures {
+        string|error text = wait f;
+        if text is error {
+            test:assertFail("Concurrent stream failed: " + text.message());
+        }
+        test:assertEquals(text, MOCK_CHAT_TEXT_RESPONSE);
+    }
+}
+
+isolated function streamText(Wso2ModelProvider provider, boolean useGenerate) returns string|error {
+    string text = "";
+    if useGenerate {
+        stream<string, Error?> fragments = check provider->generateAsStream(`Hello`);
+        check from string fragment in fragments
+            do {
+                text += fragment;
+            };
+        return text;
+    }
+    stream<ChatMessageChunk, Error?> chunks = check provider->chatAsStream({role: USER, content: "Hello"});
+    check from ChatMessageChunk chunk in chunks
+        do {
+            text += chunk.content ?: "";
+        };
+    return text;
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ModelProviderAgentStillUsesChatWithStreamingSupport() returns error? {
+    // Agents keep using the blocking `chat`: adding the streaming methods must not change an agent run.
+    Agent agent = check newWso2ModelProviderHitlAgent();
+    string|Error result = agent.run("Delete the file /tmp/old-report.txt, transfer 5000 to Alice, and transfer 50 to Bob.",
+        "wso2-provider-streaming-regression-session");
+    test:assertTrue(result is ApprovalRequiredError, "Expected the same approval pause as without streaming");
 }

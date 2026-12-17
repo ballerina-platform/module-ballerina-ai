@@ -160,7 +160,7 @@ public function main(string subject) returns error? {
 }
 ```
 
-With parallel tool calling, several tool calls are streamed concurrently. Correlate the fragments of each call using the `index` field of `ai:ToolCallChunk`, and concatenate the `arguments` fragments that share an `index` to rebuild the JSON argument string of that call.
+With parallel tool calling, several tool calls are streamed concurrently. Correlate the fragments of each call using the `index` field of `ai:ToolCallChunk`, and concatenate the `arguments` fragments that share an `index` to rebuild the JSON argument string of that call. The `id` and `name` of a call are sent only on its first fragment. Keep the `id`: when the tool results are sent back, each `ai:ChatFunctionMessage` must carry the `id` of the call it answers.
 
 #### 1.4.3 Closing the Stream
 

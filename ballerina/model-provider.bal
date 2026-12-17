@@ -202,6 +202,8 @@ const WSO2_EMBEDDINGS_USAGE_CONTEXT = "model_provider_embeddings";
 const DEFAULT_GENERATOR_CONFIG = {};
 
 # Headers sent with streaming chat requests to the WSO2 intelligence service.
+#
+# + return - The `x-product` and `x-usage-context` headers
 isolated function wso2ChatHeaders() returns map<string> => {
     "x-product": WSO2_PRODUCT,
     "x-usage-context": WSO2_CHAT_USAGE_CONTEXT
@@ -360,7 +362,7 @@ public isolated distinct client class Wso2ModelProvider {
             'stream: true
         };
         if tools.length() > 0 {
-            request.functions = tools;
+            request.tools = self.mapToChatCompletionTools(tools);
             span.addTools(tools);
         }
         return self.openChunkStream(WSO2_CHAT_COMPLETIONS_PATH, wso2ChatHeaders(), request, span);
@@ -401,7 +403,7 @@ public isolated distinct client class Wso2ModelProvider {
         Wso2SseEventStream|error sseEvents = self.streamHttpClient->post(path, request, headers,
                 targetType = Wso2SseEventStream);
         if sseEvents is error {
-            Error err = error LlmConnectionError("Error while connecting to the model", sseEvents);
+            Error err = error LlmConnectionError(getConnectionErrorMessage(sseEvents), sseEvents);
             span.close(err);
             return err;
         }
@@ -489,10 +491,9 @@ public isolated distinct client class Wso2ModelProvider {
 
 # Maps a raw WSO2 stream chunk onto a `ChatMessageChunk`.
 #
-# The wire format uses the legacy single `function_call` delta, which has no index or call
-# id, so tool-call fragments are emitted at index `0`, with `name` as sent on the first
-# fragment and `arguments` passed through as raw JSON-string fragments. The wire format
-# has no reasoning field, so `reasoning` is always `()`.
+# Each `tool_calls` delta entry becomes a `ToolCallChunk` with the same `index`; `id` and
+# `name` are passed on as sent (only on the first fragment of a call) and `arguments` as raw
+# JSON-string fragments. The wire format has no reasoning field, so `reasoning` is always `()`.
 #
 # + rawChunk - The raw, provider-specific chunk parsed from an SSE `data` payload
 # + return - The mapped chunk, or `()` when the event carries nothing for the caller
@@ -508,18 +509,10 @@ isolated function mapWso2StreamChunk(Wso2StreamChunk rawChunk) returns ChatMessa
     string? content = delta?.content == "" ? () : delta?.content;
 
     ToolCallChunk[]? toolCalls = ();
-    Wso2StreamFunctionCall? functionCall = delta?.functionCall;
-    if functionCall is Wso2StreamFunctionCall {
-        ToolCallChunk toolCall = {index: 0};
-        string? name = functionCall.name;
-        if name is string {
-            toolCall.name = name;
-        }
-        string? arguments = functionCall.arguments;
-        if arguments is string {
-            toolCall.arguments = arguments;
-        }
-        toolCalls = [toolCall];
+    Wso2StreamToolCall[]? rawToolCalls = delta?.toolCalls;
+    if rawToolCalls is Wso2StreamToolCall[] && rawToolCalls.length() > 0 {
+        toolCalls = from [int, Wso2StreamToolCall] [position, rawToolCall] in rawToolCalls.enumerate()
+            select mapWso2StreamToolCall(rawToolCall, position);
     }
 
     FinishReason? finishReason = mapWso2FinishReason(choice?.finishReason);
@@ -533,6 +526,31 @@ isolated function mapWso2StreamChunk(Wso2StreamChunk rawChunk) returns ChatMessa
         chunk.id = id;
     }
     return chunk;
+}
+
+# Maps one raw `tool_calls` delta entry onto a `ToolCallChunk`, keeping only the fields that were sent.
+#
+# + rawToolCall - The raw tool call delta entry
+# + position - Position of the entry in the delta, used as the index if the provider omits it
+# + return - The mapped tool call fragment
+isolated function mapWso2StreamToolCall(Wso2StreamToolCall rawToolCall, int position) returns ToolCallChunk {
+    ToolCallChunk toolCall = {index: rawToolCall.index ?: position};
+    string? id = rawToolCall?.id;
+    if id is string && id != "" {
+        toolCall.id = id;
+    }
+    Wso2StreamToolCallFunction? 'function = rawToolCall?.'function;
+    if 'function is Wso2StreamToolCallFunction {
+        string? name = 'function?.name;
+        if name is string && name != "" {
+            toolCall.name = name;
+        }
+        string? arguments = 'function?.arguments;
+        if arguments is string {
+            toolCall.arguments = arguments;
+        }
+    }
+    return toolCall;
 }
 
 # Normalizes a raw WSO2 `finish_reason` value onto the shared `FinishReason` enum.
@@ -580,9 +598,8 @@ class Wso2ChatStreamIterator {
     // Whether the model signalled the end of its response with `[DONE]` or a finish reason.
     private boolean completed = false;
     private string content = "";
-    private boolean hasToolCall = false;
-    private string? toolName = ();
-    private string toolArguments = "";
+    // Tool calls assembled from the streamed fragments, keyed by their `index`.
+    private final map<StreamedToolCall> toolCalls = {};
 
     isolated function init(Wso2SseEventStream events, observe:LlmSpan span) {
         self.events = events;
@@ -671,26 +688,30 @@ class Wso2ChatStreamIterator {
             return;
         }
         foreach ToolCallChunk toolCall in toolCalls {
-            self.hasToolCall = true;
+            string key = toolCall.index.toString();
+            StreamedToolCall accumulated = self.toolCalls[key] ?: {index: toolCall.index};
+            string? id = toolCall?.id;
+            if id is string {
+                accumulated.id = id;
+            }
             string? name = toolCall?.name;
             if name is string {
-                self.toolName = name;
+                accumulated.name = name;
             }
-            self.toolArguments += toolCall?.arguments ?: "";
+            accumulated.arguments += toolCall?.arguments ?: "";
+            self.toolCalls[key] = accumulated;
         }
     }
 
     // Returns the assistant message assembled from the chunks received so far, or `()` if no
-    // content or tool call was received. Arguments that are not valid JSON (for example, when
-    // the stream was cut off mid-call) are left out.
+    // content or tool call was received.
     isolated function outputMessage() returns ChatAssistantMessage? {
-        if self.content.length() == 0 && !self.hasToolCall {
+        if self.content.length() == 0 && self.toolCalls.length() == 0 {
             return ();
         }
         ChatAssistantMessage message = {role: ASSISTANT, content: self.content.length() > 0 ? self.content : ()};
-        if self.hasToolCall {
-            map<json>|error arguments = self.toolArguments.fromJsonStringWithType();
-            message.toolCalls = [{name: self.toolName ?: "", arguments: arguments is map<json> ? arguments : ()}];
+        if self.toolCalls.length() > 0 {
+            message.toolCalls = toFunctionCalls(self.toolCalls.toArray());
         }
         return message;
     }
@@ -729,6 +750,45 @@ class Wso2ChatStreamIterator {
             return error LlmConnectionError("Error while closing the streaming response", closeErr);
         }
     }
+}
+
+# A tool call assembled from streamed `ToolCallChunk` fragments that share an `index`.
+type StreamedToolCall record {|
+    # Index shared by the fragments of the call
+    int index;
+    # Identifier of the call, from its first fragment
+    string id?;
+    # Name of the function to call, from its first fragment
+    string name?;
+    # The JSON-string arguments, concatenated from all fragments
+    string arguments = "";
+|};
+
+# Converts streamed tool calls into `FunctionCall`s, ordered by `index`. Arguments that are not a
+# valid JSON object (for example, when the stream was cut off mid-call) are left out, and an empty
+# argument string is treated as no arguments.
+#
+# + toolCalls - The tool calls assembled from the stream
+# + return - The function calls, ordered by index
+isolated function toFunctionCalls(StreamedToolCall[] toolCalls) returns FunctionCall[] {
+    StreamedToolCall[] ordered = from StreamedToolCall toolCall in toolCalls
+        order by toolCall.index ascending
+        select toolCall;
+    FunctionCall[] functionCalls = [];
+    foreach StreamedToolCall toolCall in ordered {
+        string arguments = toolCall.arguments.trim();
+        map<json>|error parsedArguments = arguments == "" ? {} : arguments.fromJsonStringWithType();
+        FunctionCall functionCall = {
+            name: toolCall.name ?: "",
+            arguments: parsedArguments is map<json> ? parsedArguments : ()
+        };
+        string? id = toolCall?.id;
+        if id is string {
+            functionCall.id = id;
+        }
+        functionCalls.push(functionCall);
+    }
+    return functionCalls;
 }
 
 isolated function convertMessageToJson(ChatMessage[]|ChatMessage messages) returns json {

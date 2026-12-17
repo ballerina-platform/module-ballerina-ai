@@ -347,16 +347,27 @@ type Wso2StreamChoice record {
 };
 
 # + content - The answer text fragment for this chunk
-# + functionCall - The function name/arguments fragment, when the model is calling a function
+# + toolCalls - Tool call fragments, when the model is calling one or more tools
 type Wso2StreamDelta record {
     string? content?;
-    @jsondata:Name {value: "function_call"}
-    Wso2StreamFunctionCall? functionCall?;
+    @jsondata:Name {value: "tool_calls"}
+    Wso2StreamToolCall[]? toolCalls?;
+};
+
+# + index - Index of the tool call; fragments of the same call share it
+# + id - Identifier of the tool call; only sent on the first fragment of the call
+# + type - Type of the tool call, `function`; only sent on the first fragment of the call
+# + function - The function name and arguments fragment
+type Wso2StreamToolCall record {
+    int index?;
+    string? id?;
+    string? 'type?;
+    Wso2StreamToolCallFunction? 'function?;
 };
 
 # + name - Name of the function to call; only sent on the first fragment of the call
 # + arguments - Incremental JSON-string fragment of the function arguments
-type Wso2StreamFunctionCall record {
-    string name?;
-    string arguments?;
+type Wso2StreamToolCallFunction record {
+    string? name?;
+    string? arguments?;
 };
