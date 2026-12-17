@@ -313,8 +313,8 @@ type Wso2SseEventStream stream<http:SseEvent, error?>;
 # Raw shape of a single SSE `data` payload emitted by the WSO2 intelligence
 # `/chat/completions` endpoint when `stream: true` is set, mirroring the OpenAI
 # chat-completion-chunk wire format. Kept separate from the public `ChatMessageChunk`
-# type since the wire format uses provider-specific/legacy field names (for example,
-# `function_call` rather than `tool_calls`).
+# type since the wire format uses provider-specific field names and nesting (for example,
+# `tool_calls[].function.arguments` rather than `toolCalls[].arguments`).
 #
 # + id - Unique identifier for the completion; stable across all chunks of one response
 # + model - The model that produced the completion
