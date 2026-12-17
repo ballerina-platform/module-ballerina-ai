@@ -14,8 +14,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import ai.intelligence;
-
 import ballerina/data.jsondata;
 import ballerina/http;
 
@@ -325,8 +323,23 @@ type Wso2StreamChunk record {
     string id?;
     string model?;
     Wso2StreamChoice[] choices?;
-    intelligence:CompletionUsage? usage?;
+    Wso2StreamUsage? usage?;
     Wso2StreamError? 'error?;
+};
+
+# Token usage reported in a stream, usually on its last chunk. Every count is optional, so a
+# partial usage object doesn't fail the chunk that carries it.
+#
+# + promptTokens - Number of tokens in the prompt
+# + completionTokens - Number of tokens in the generated completion
+# + totalTokens - Total number of tokens used in the request
+type Wso2StreamUsage record {
+    @jsondata:Name {value: "prompt_tokens"}
+    int? promptTokens?;
+    @jsondata:Name {value: "completion_tokens"}
+    int? completionTokens?;
+    @jsondata:Name {value: "total_tokens"}
+    int? totalTokens?;
 };
 
 # Error details carried by a mid-stream error event.

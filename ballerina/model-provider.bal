@@ -20,6 +20,7 @@ import ai.observe;
 import ballerina/data.jsondata;
 import ballerina/http;
 import ballerina/jballerina.java;
+import ballerina/log;
 
 # Roles for the chat messages.
 public enum ROLE {
@@ -153,6 +154,11 @@ public type ModelProvider distinct isolated client object {
         returns ChatAssistantMessage|Error;
 
     # Sends a streaming chat request to the model with the given messages and tools.
+    #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
+    #
     # + messages - List of chat messages or a user message
     # + tools - Tool definitions to be used for the tool call
     # + stop - Stop sequence to stop the completion
@@ -173,6 +179,10 @@ public type ModelProvider distinct isolated client object {
     #
     # Streaming produces text only: structured types have no valid intermediate state, so use
     # `generate` for structured output.
+    #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
     #
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
@@ -341,6 +351,10 @@ public isolated distinct client class Wso2ModelProvider {
 
     # Sends a streaming chat request to the model with the given messages and tools.
     #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
+    #
     # + messages - List of chat messages or a user message
     # + tools - Tool definitions to be used for the tool call
     # + stop - Stop sequence to stop the completion
@@ -370,6 +384,10 @@ public isolated distinct client class Wso2ModelProvider {
 
     # Sends a streaming chat request to the model using the given prompt and streams
     # back the generated answer as text fragments.
+    #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
     #
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
@@ -496,9 +514,10 @@ public isolated distinct client class Wso2ModelProvider {
 # JSON-string fragments. The wire format has no reasoning field, so `reasoning` is always `()`.
 #
 # + rawChunk - The raw, provider-specific chunk parsed from an SSE `data` payload
-# + return - The mapped chunk, or `()` when the event carries nothing for the caller
-# (no choices, the role-only opening delta, or a usage-only event)
-isolated function mapWso2StreamChunk(Wso2StreamChunk rawChunk) returns ChatMessageChunk? {
+# + return - The mapped chunk, `()` when the event carries nothing for the caller
+# (no choices, the role-only opening delta, or a usage-only event), or an `LlmInvalidResponseError`
+# when a tool call fragment has no `index`
+isolated function mapWso2StreamChunk(Wso2StreamChunk rawChunk) returns ChatMessageChunk?|Error {
     Wso2StreamChoice[]? choices = rawChunk.choices;
     if choices is () || choices.length() == 0 {
         return ();
@@ -511,8 +530,11 @@ isolated function mapWso2StreamChunk(Wso2StreamChunk rawChunk) returns ChatMessa
     ToolCallChunk[]? toolCalls = ();
     Wso2StreamToolCall[]? rawToolCalls = delta?.toolCalls;
     if rawToolCalls is Wso2StreamToolCall[] && rawToolCalls.length() > 0 {
-        toolCalls = from [int, Wso2StreamToolCall] [position, rawToolCall] in rawToolCalls.enumerate()
-            select mapWso2StreamToolCall(rawToolCall, position);
+        ToolCallChunk[] mapped = [];
+        foreach Wso2StreamToolCall rawToolCall in rawToolCalls {
+            mapped.push(check mapWso2StreamToolCall(rawToolCall));
+        }
+        toolCalls = mapped;
     }
 
     FinishReason? finishReason = mapWso2FinishReason(choice?.finishReason);
@@ -530,11 +552,17 @@ isolated function mapWso2StreamChunk(Wso2StreamChunk rawChunk) returns ChatMessa
 
 # Maps one raw `tool_calls` delta entry onto a `ToolCallChunk`, keeping only the fields that were sent.
 #
+# The `index` is what keeps the fragments of parallel tool calls apart, so a fragment without it is
+# rejected rather than guessed: guessing would merge the arguments of different calls.
+#
 # + rawToolCall - The raw tool call delta entry
-# + position - Position of the entry in the delta, used as the index if the provider omits it
-# + return - The mapped tool call fragment
-isolated function mapWso2StreamToolCall(Wso2StreamToolCall rawToolCall, int position) returns ToolCallChunk {
-    ToolCallChunk toolCall = {index: rawToolCall.index ?: position};
+# + return - The mapped tool call fragment, or an `LlmInvalidResponseError` if it has no `index`
+isolated function mapWso2StreamToolCall(Wso2StreamToolCall rawToolCall) returns ToolCallChunk|Error {
+    int? index = rawToolCall.index;
+    if index is () {
+        return error LlmInvalidResponseError("Tool call fragment received from the model has no index");
+    }
+    ToolCallChunk toolCall = {index};
     string? id = rawToolCall?.id;
     if id is string && id != "" {
         toolCall.id = id;
@@ -610,7 +638,7 @@ class Wso2ChatStreamIterator {
         while !self.isDone() {
             record {|http:SseEvent value;|}|error? nextEvent = self.events.next();
             if nextEvent is () {
-                if self.completed {
+                if self.isCompleted() {
                     return self.finish();
                 }
                 Error err = error LlmConnectionError("Streaming response from the model ended before it completed");
@@ -643,7 +671,10 @@ class Wso2ChatStreamIterator {
                 return self.endWithError(err);
             }
             self.recordObservations(rawChunk);
-            ChatMessageChunk? chunk = mapWso2StreamChunk(rawChunk);
+            ChatMessageChunk?|Error chunk = mapWso2StreamChunk(rawChunk);
+            if chunk is Error {
+                return self.endWithError(chunk);
+            }
             if chunk is ChatMessageChunk {
                 self.collectOutput(chunk);
                 return {value: chunk};
@@ -653,7 +684,7 @@ class Wso2ChatStreamIterator {
     }
 
     public isolated function close() returns Error? {
-        return self.finish();
+        return self.finish(reportCloseError = true);
     }
 
     // Reports the response id, token usage and raw finish reason carried by `rawChunk` to the span.
@@ -662,16 +693,24 @@ class Wso2ChatStreamIterator {
         if id is string {
             self.span.addResponseId(id);
         }
-        intelligence:CompletionUsage? usage = rawChunk?.usage;
-        if usage is intelligence:CompletionUsage {
-            self.span.addInputTokenCount(usage.promptTokens);
-            self.span.addOutputTokenCount(usage.completionTokens);
+        Wso2StreamUsage? usage = rawChunk?.usage;
+        if usage is Wso2StreamUsage {
+            int? promptTokens = usage?.promptTokens;
+            if promptTokens is int {
+                self.span.addInputTokenCount(promptTokens);
+            }
+            int? completionTokens = usage?.completionTokens;
+            if completionTokens is int {
+                self.span.addOutputTokenCount(completionTokens);
+            }
         }
         Wso2StreamChoice[]? choices = rawChunk.choices;
         if choices is Wso2StreamChoice[] && choices.length() > 0 {
             string? finishReason = choices[0]?.finishReason;
             if finishReason is string {
-                self.completed = true;
+                lock {
+                    self.completed = true;
+                }
                 self.span.addFinishReason(finishReason);
             }
         }
@@ -679,6 +718,13 @@ class Wso2ChatStreamIterator {
 
     // Accumulates the content and tool-call fragments of `chunk` into the output message.
     private isolated function collectOutput(ChatMessageChunk chunk) {
+        lock {
+            self.collectOutputLocked(chunk);
+        }
+    }
+
+    // Does the work of `collectOutput`; the caller must hold the lock.
+    private isolated function collectOutputLocked(ChatMessageChunk chunk) {
         string? content = chunk.content;
         if content is string {
             self.content += content;
@@ -706,6 +752,13 @@ class Wso2ChatStreamIterator {
     // Returns the assistant message assembled from the chunks received so far, or `()` if no
     // content or tool call was received.
     isolated function outputMessage() returns ChatAssistantMessage? {
+        lock {
+            return self.outputMessageLocked();
+        }
+    }
+
+    // Does the work of `outputMessage`; the caller must hold the lock.
+    private isolated function outputMessageLocked() returns ChatAssistantMessage? {
         if self.content.length() == 0 && self.toolCalls.length() == 0 {
             return ();
         }
@@ -722,6 +775,12 @@ class Wso2ChatStreamIterator {
         }
     }
 
+    private isolated function isCompleted() returns boolean {
+        lock {
+            return self.completed;
+        }
+    }
+
     // Ends the stream with `err` and returns it.
     private isolated function endWithError(Error err) returns Error {
         if self.finish(err) is Error {
@@ -730,9 +789,14 @@ class Wso2ChatStreamIterator {
         return err;
     }
 
-    // Marks the stream as done, closes the underlying SSE stream and closes the span with `err`,
-    // unless the stream was already done. Returns the error from closing the SSE stream, if any.
-    private isolated function finish(Error? err = ()) returns Error? {
+    // Marks the stream as done, closes the underlying SSE stream and closes the span, unless the
+    // stream was already done. The span is closed with `err` when the stream failed.
+    //
+    // A failure to close the SSE stream is handled by how the stream ended:
+    // - after a failure (`err` is set), `err` is the root cause, so it is reported instead;
+    // - when the caller closes the stream (`reportCloseError`), it is returned and recorded on the span;
+    // - after the response completed, every chunk was already delivered, so it is only logged.
+    private isolated function finish(Error? err = (), boolean reportCloseError = false) returns Error? {
         lock {
             if self.done {
                 return;
@@ -745,10 +809,21 @@ class Wso2ChatStreamIterator {
             self.span.addOutputType(observe:TEXT);
             self.span.addOutputMessages(output);
         }
-        self.span.close(err);
-        if closeErr is error {
-            return error LlmConnectionError("Error while closing the streaming response", closeErr);
+        if err is Error {
+            self.span.close(err);
+            return;
         }
+        if closeErr is () {
+            self.span.close();
+            return;
+        }
+        Error closeError = error LlmConnectionError("Error while closing the streaming response", closeErr);
+        if reportCloseError {
+            self.span.close(closeError);
+            return closeError;
+        }
+        log:printWarn("Failed to close the completed streaming response from the model", closeError);
+        self.span.close();
     }
 }
 

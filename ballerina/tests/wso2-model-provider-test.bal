@@ -16,6 +16,7 @@
 
 import ai.observe;
 
+import ballerina/data.jsondata;
 import ballerina/http;
 import ballerina/test;
 
@@ -27,8 +28,6 @@ const MOCK_CONTEXT_LENGTH_ERROR = "This model's maximum context length is 128000
     "resulted in 178766 tokens. Please reduce the length of the messages or functions.";
 const MOCK_ECHO_TOOLS_PROMPT = "ECHO_TOOLS";
 const MOCK_MALFORMED_ARGS_PROMPT = "MALFORMED_ARGS";
-// Nothing listens on this port, so requests to it fail to connect.
-const UNREACHABLE_CHAT_URL = "http://localhost:9199";
 
 const MOCK_STREAM_TEXT_ID = "chatcmpl-text";
 const MOCK_STREAM_TOOL_ID = "chatcmpl-tool";
@@ -126,10 +125,28 @@ function mockParallelToolCallStreamEvents() returns http:SseEvent[] => [
     {data: "[DONE]"}
 ];
 
+// Returns the URL of a local port that nothing listens on. A listener is bound to a free port and
+// stopped again, so the port is known to be free instead of assumed to be.
+function unreachableLocalUrl() returns string|error {
+    foreach int port in 19190 ..< 19200 {
+        http:Listener|error probe = new (port);
+        if probe is error {
+            continue;
+        }
+        if probe.'start() is error {
+            continue;
+        }
+        check probe.immediateStop();
+        return string `http://localhost:${port}`;
+    }
+    return error("No free local port found for the connection-failure test");
+}
+
 // Streams a single content chunk carrying a JSON summary of the request, so tests can check what was sent.
 function mockEchoStreamEvents(json payload, string? product, string? usageContext) returns http:SseEvent[] {
     json summary = {
         'stream: checkpanic payload.'stream,
+        hasTools: payload is map<json> && payload.hasKey("tools"),
         tools: payload.tools is error ? () : checkpanic payload.tools,
         functions: payload.functions is error ? () : checkpanic payload.functions,
         stop: payload.stop is error ? () : checkpanic payload.stop,
@@ -889,7 +906,7 @@ function testWso2ModelProviderChatAsStreamHttpError() returns error? {
     groups: ["wso2-model-provider"]
 }
 function testWso2ModelProviderChatAsStreamConnectionFailure() returns error? {
-    Wso2ModelProvider provider = check new (UNREACHABLE_CHAT_URL, "test-token");
+    Wso2ModelProvider provider = check new (check unreachableLocalUrl(), "test-token");
     stream<ChatMessageChunk, Error?>|Error result = provider->chatAsStream({role: USER, content: "Hello"}, []);
     test:assertTrue(result is LlmConnectionError, "Expected an `LlmConnectionError` when the model is unreachable");
 }
@@ -1273,6 +1290,8 @@ function testWso2ModelProviderChatAsStreamWithoutToolsSendsNoTools() returns err
         check provider->chatAsStream({role: USER, content: TRIGGER_ECHO_STREAM_REQUEST});
     ChatAssistantMessage echoed = check assembleAssistantMessage(check collectChunks(chunkStream));
     map<json> sent = check (check (echoed.content ?: "").fromJsonString()).ensureType();
+    // The key must be absent, not sent as null.
+    test:assertEquals(sent["hasTools"], false);
     test:assertEquals(sent["tools"], ());
     test:assertEquals(sent["functions"], ());
     test:assertEquals(sent["stop"], ());
@@ -1359,9 +1378,24 @@ function testWso2ModelProviderChatAsStreamErrorIncludesProviderMessage() returns
 @test:Config {
     groups: ["wso2-model-provider", "wso2-stream"]
 }
-function testWso2StreamToolCallChunkMapping() {
+function testWso2StreamChunkWithPartialUsage() returns error? {
+    // A usage object without some of the counts must not fail the chunk that carries it.
+    Wso2StreamChunk chunk = check jsondata:parseString(
+        string `{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3}}`);
+    test:assertEquals(chunk?.usage?.promptTokens, 3);
+    test:assertEquals(chunk?.usage?.completionTokens, ());
+
+    Wso2StreamChunk nullCounts = check jsondata:parseString(
+        string `{"id":"c1","choices":[],"usage":{"prompt_tokens":null,"completion_tokens":5,"total_tokens":null}}`);
+    test:assertEquals(nullCounts?.usage?.completionTokens, 5);
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2StreamToolCallChunkMapping() returns error? {
     // Each delta entry keeps its own index; only the fields that were sent are set.
-    ChatMessageChunk? mapped = mapWso2StreamChunk({
+    ChatMessageChunk? mapped = check mapWso2StreamChunk({
         id: "c1",
         choices: [
             {
@@ -1382,11 +1416,15 @@ function testWso2StreamToolCallChunkMapping() {
     };
     test:assertEquals(mapped, expected);
 
-    // A missing index falls back to the entry's position; null and empty ids and names are left out.
-    ChatMessageChunk expectedFallback = {role: ASSISTANT, toolCalls: [{index: 0, arguments: "{"}, {index: 1, arguments: "}"}]};
+    // Null and empty ids and names are left out.
+    ChatMessageChunk expectedSparse = {role: ASSISTANT, toolCalls: [{index: 0, arguments: "{"}, {index: 1, arguments: "}"}]};
     test:assertEquals(mapWso2StreamChunk({
-        choices: [{delta: {toolCalls: [{id: (), 'function: {name: "", arguments: "{"}}, {'function: {arguments: "}"}}]}}]
-    }), expectedFallback);
+        choices: [{delta: {toolCalls: [{index: 0, id: (), 'function: {name: "", arguments: "{"}}, {index: 1, 'function: {arguments: "}"}}]}}]
+    }), expectedSparse);
+
+    // A fragment without an index is rejected, because it could belong to any of the parallel calls.
+    ChatMessageChunk?|Error noIndex = mapWso2StreamChunk({choices: [{delta: {toolCalls: [{'function: {arguments: "{"}}]}}]});
+    test:assertTrue(noIndex is LlmInvalidResponseError, "Expected an LlmInvalidResponseError for a tool call without an index");
 
     // An empty tool_calls array carries nothing for the caller.
     test:assertEquals(mapWso2StreamChunk({choices: [{delta: {toolCalls: []}}]}), ());
