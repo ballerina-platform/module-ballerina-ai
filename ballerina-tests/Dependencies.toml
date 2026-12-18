@@ -30,7 +30,7 @@ dependencies = [
 [[package]]
 org = "ballerina"
 name = "ai"
-version = "1.18.0"
+version = "1.19.0"
 dependencies = [
 	{org = "ballerina", name = "a2a"},
 	{org = "ballerina", name = "cache"},
@@ -67,7 +67,7 @@ modules = [
 [[package]]
 org = "ballerina"
 name = "ai_tests"
-version = "1.18.0"
+version = "1.19.0"
 dependencies = [
 	{org = "ballerina", name = "ai"},
 	{org = "ballerina", name = "data.jsondata"},

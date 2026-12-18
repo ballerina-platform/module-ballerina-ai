@@ -394,11 +394,12 @@ function testMissingPackagedSkillPathFails() {
 
 // A packaged skill. `bal test` puts the package's own `resources` directory on the class path, but the `ai` package
 // must not ship test fixtures, so these tests put a directory that holds the fixture on the class path instead.
+// A native image has no class path, so these tests are in the `packaged` group, which the GraalVM build disables.
 const PACKAGED_CLASS_PATH_ENTRY = SKILLS_RESOURCES + "/../packaged";
 const PACKAGED_SKILL_PATH = "ai_tests/skills/packaged-skill";
 const CLASS_PATH_PROPERTY = "java.class.path";
 
-@test:Config {groups: ["skills"]}
+@test:Config {groups: ["skills", "packaged"]}
 function testReadPackagedSkillResource() returns error? {
     string? classPath = check setPackagedClassPath();
     map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
@@ -408,7 +409,7 @@ function testReadPackagedSkillResource() returns error? {
     test:assertEquals(check content, "# Packaged guide\n\nFollow the packaged guide.\n");
 }
 
-@test:Config {groups: ["skills"], dataProvider: rejectedPackagedResourceData}
+@test:Config {groups: ["skills", "packaged"], dataProvider: rejectedPackagedResourceData}
 function testRejectedPackagedSkillResource(string resourcePath, string expectedMessage) returns error? {
     string? classPath = check setPackagedClassPath();
     map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
@@ -430,7 +431,7 @@ function rejectedPackagedResourceData() returns string[][] => [
     ["references/unlisted.md", "is not available in skill 'packaged-skill'"]
 ];
 
-@test:Config {groups: ["skills"]}
+@test:Config {groups: ["skills", "packaged"]}
 function testReadBinaryPackagedSkillResource() returns error? {
     string? classPath = check setPackagedClassPath();
     map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
@@ -445,7 +446,7 @@ function testReadBinaryPackagedSkillResource() returns error? {
         "Resource 'assets/logo.png' of skill 'packaged-skill' is a binary file and cannot be returned as text");
 }
 
-@test:Config {groups: ["skills"]}
+@test:Config {groups: ["skills", "packaged"]}
 function testPackagedSkillResourceIsReadFromTheClassPathOnly() returns error? {
     string? classPath = check setPackagedClassPath();
     map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILL_PATH}]);
@@ -460,7 +461,7 @@ function testPackagedSkillResourceIsReadFromTheClassPathOnly() returns error? {
 
 const PACKAGED_SKILLS_DIR_PATH = "ai_tests/skills";
 
-@test:Config {groups: ["skills"]}
+@test:Config {groups: ["skills", "packaged"]}
 function testLoadPackagedDirectoryOfSkills() returns error? {
     string? classPath = check setPackagedClassPath();
     map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILLS_DIR_PATH}]);
@@ -474,7 +475,7 @@ function testLoadPackagedDirectoryOfSkills() returns error? {
         "A second packaged skill, used for testing a directory of skills.");
 }
 
-@test:Config {groups: ["skills"]}
+@test:Config {groups: ["skills", "packaged"]}
 function testReadResourceOfSkillInPackagedDirectory() returns error? {
     string? classPath = check setPackagedClassPath();
     map<SkillInfo> & readonly|Error skills = loadSkills([{resourcePath: PACKAGED_SKILLS_DIR_PATH}]);
@@ -484,7 +485,7 @@ function testReadResourceOfSkillInPackagedDirectory() returns error? {
     test:assertEquals(check content, "# Packaged guide\n\nFollow the packaged guide.\n");
 }
 
-@test:Config {groups: ["skills"]}
+@test:Config {groups: ["skills", "packaged"]}
 function testAgentWithPackagedSkill() returns error? {
     string? classPath = check setPackagedClassPath();
     SkillsMockLLM model = new ("packaged-skill");
