@@ -11,6 +11,9 @@ This file documents all significant changes made to the Ballerina AI package acr
 - [Add Streaming Support to `ai:Agent.run`](https://github.com/ballerina-platform/module-ballerina-ai/pull/174)
   - `Agent.run` accepts `enableStreaming = true` and returns `stream<string, ai:Error?>` (the answer text) or
     `stream<ai:AgentEvent, ai:Error?>` (every step of the run, including tool calls and human-approval pauses)
+  - **Breaking:** `ai:DependentlyTypedAgent.run` gains the `enableStreaming` parameter and a wider `td` type. A custom agent
+    class that includes `*ai:DependentlyTypedAgent` must update its `run` signature to match. `ai:FixedTypedAgent` is not
+    affected
 - [Add `A2aToolKit` to expose a remote A2A agent as a single tool for an agent](https://github.com/ballerina-platform/ballerina-library/issues/9912)
 
 ### Fixed
