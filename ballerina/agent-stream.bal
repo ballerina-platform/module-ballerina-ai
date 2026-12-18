@@ -313,10 +313,16 @@ class AgentEventIterator {
     }
 }
 
+# Separates the text of one reasoning-action cycle from the text of the previous one in a text stream.
+const string CYCLE_TEXT_SEPARATOR = "\n\n";
+
 # Projects an agent event stream onto the answer text (`stream<string, Error?>`), yielding each
-# content fragment. A pause for human approval ends the stream with an `ApprovalRequiredError`.
+# content fragment. The text a cycle writes before its tool calls is separated from the next cycle's text by a
+# blank line. A pause for human approval ends the stream with an `ApprovalRequiredError`.
 class AgentTextIterator {
     private final stream<AgentEvent, Error?> events;
+    # The cycle of the last content fragment yielded; `0` until one has been
+    private int lastCycle = 0;
 
     isolated function init(stream<AgentEvent, Error?> events) {
         self.events = events;
@@ -330,7 +336,10 @@ class AgentTextIterator {
             }
             AgentEvent event = next.value;
             if event is ContentDeltaEvent {
-                return {value: event.content};
+                string text = self.lastCycle != 0 && event.iteration != self.lastCycle
+                    ? CYCLE_TEXT_SEPARATOR + event.content : event.content;
+                self.lastCycle = event.iteration;
+                return {value: text};
             }
             if event is ApprovalRequiredEvent {
                 return error ApprovalRequiredError(event.message, requests = event.requests);

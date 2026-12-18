@@ -449,7 +449,8 @@ public isolated distinct class Agent {
     #
     # Streaming produces text only - structured types have no valid intermediate state - so bind to a
     # structured type without `enableStreaming` instead. Text the model generates alongside tool calls
-    # (e.g. "Let me look that up") is streamed too. A streamed run makes progress only as the stream is
+    # (e.g. "Let me look that up") is streamed too; in a `stream<string, Error?>` it is separated from the next
+    # cycle's text by a blank line. A streamed run makes progress only as the stream is
     # consumed; closing the stream before it ends abandons the run and the turn is not written to memory.
     #
     # **Note:** Calls to this function using the same session ID must be invoked sequentially by the caller,
