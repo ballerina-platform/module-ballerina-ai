@@ -1364,7 +1364,9 @@ public isolated distinct class Agent {
 
     public isolated function init(*AgentConfiguration config) returns Error?;
     public isolated function run(anydata|Prompt|Resume query, string sessionId = DEFAULT_SESSION_ID,
-            Context context = new, typedesc<Trace|anydata> td = <>) returns td|Error;
+            Context context = new,
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td = <>,
+            boolean enableStreaming = false) returns td|Error;
 }
 ```
 
@@ -1440,6 +1442,8 @@ The `run` method executes the agent for a query and binds the result to the type
 - `context`: An `ai:Context` passed to tools that declare an `ai:Context` parameter (see
   [Section 4](#4-tools)).
 - `td`: The expected return type, which is inferred from the call site.
+- `enableStreaming`: When `true`, `run` returns the response as a stream (see [Section 5.2.1](#521-streaming-a-run)).
+  The default is `false`.
 
 The expected return type determines the form of the result.
 
@@ -1474,6 +1478,57 @@ public function main() returns error? {
 
     // Full execution trace
     ai:Trace trace = check mathTutorAgent.run("What is 2 + 2?");
+}
+```
+
+#### 5.2.1. Streaming a run
+
+When `enableStreaming` is `true`, the expected type must be one of the following stream types. The agent then
+returns the response as it is generated, instead of waiting for the whole run to finish.
+
+| Expected type | Items |
+|---|---|
+| `stream<string, ai:Error?>` | The answer text, fragment by fragment. Tool calls run silently. The text a reasoning-action cycle writes before its tool calls is separated from the next cycle's text by a blank line. |
+| `stream<ai:AgentEvent, ai:Error?>` | Every step of the run, as the events below. |
+
+`ai:AgentEvent` is one of the following records. Each carries a `kind` discriminator.
+
+- `ai:ContentDeltaEvent` and `ai:ReasoningDeltaEvent`: A fragment of the text, or of the reasoning, that the model is
+  generating, with the `iteration` (reasoning-action cycle) it belongs to.
+- `ai:ToolCallEvent`: A tool call proposed by the model, emitted once its fragments are assembled, with the tool
+  `name`, the `arguments` and the optional `id`.
+- `ai:ToolResultEvent`: The outcome of a tool call: its `output`, whether it failed (`isError`), and the same `name`
+  and `id`. A call rejected by a human is reported as an error result.
+- `ai:ApprovalRequiredEvent`: Terminal event. The run paused for human approval (see
+  [Section 5.5](#55-human-in-the-loop-approval)). Continue it by passing an `ai:Resume` to `run`, which can be
+  streamed as well.
+- `ai:AgentCompletedEvent`: Terminal event. The run completed with the final `answer`.
+
+A run ends with exactly one terminal event. In the text stream, a pause for human approval ends the stream with an
+`ai:ApprovalRequiredError`. Any other failure ends either stream with an `ai:Error`.
+
+- Streaming produces text only. A structured type has no valid intermediate state, so a structured result is
+  requested without `enableStreaming`.
+- Setting a stream type without `enableStreaming = true`, or `enableStreaming = true` with a type that is not one of
+  the above, returns an `ai:Error` when `run` is called. The mismatch is not detected at compile time.
+- A streamed run makes progress only as the stream is consumed. Closing the stream before it ends abandons the run
+  and the turn is not written to memory.
+- Always read the stream to its end or close it. A streamed `ai:Resume` claims its pending approval when `run`
+  returns, and gives it back only if the stream is closed before it is first read. A stream that is dropped without
+  being read or closed loses the pending approval and leaves the run's observability span open.
+
+```ballerina
+public function main() returns error? {
+    stream<ai:AgentEvent, ai:Error?> events = check weatherAgent.run("What is the weather in Colombo?",
+            enableStreaming = true);
+    check from ai:AgentEvent event in events
+        do {
+            if event is ai:ContentDeltaEvent {
+                io:print(event.content);
+            } else if event is ai:ToolCallEvent {
+                io:println("\nCalling ", event.name);
+            }
+        };
 }
 ```
 
@@ -1742,7 +1797,9 @@ public type AgentType DependentlyTypedAgent|FixedTypedAgent;
 
 public type DependentlyTypedAgent distinct isolated object {
     public isolated function run(anydata|Prompt|Resume query, string sessionId = DEFAULT_SESSION_ID,
-            Context context = new, typedesc<Trace|anydata> td = <>) returns td|Error;
+            Context context = new,
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td = <>,
+            boolean enableStreaming = false) returns td|Error;
 };
 
 public type FixedTypedAgent distinct isolated object {
@@ -1754,7 +1811,9 @@ public type FixedTypedAgent distinct isolated object {
 ```
 
 - `ai:DependentlyTypedAgent`: The `run` result type is inferred from the call site, as with `ai:Agent`, which
-  includes this type.
+  includes this type. Its `run` takes the `enableStreaming` parameter and accepts the stream types of
+  [Section 5.2.1](#521-streaming-a-run) as `td`, so a class that includes this type must declare `run` with the
+  same signature.
 - `ai:FixedTypedAgent`: `run` returns a value of the implementation's own `anydata` type, and `trace` returns the
   full `ai:Trace` of the execution.
 
