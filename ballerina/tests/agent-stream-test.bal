@@ -269,7 +269,8 @@ function testStreamingText() returns error? {
     stream<string, Error?> text = check agent.run("Weather in Colombo?", "stream-text-session", enableStreaming = true);
     var [collected, err] = collectText(text);
     test:assertEquals(err, ());
-    test:assertEquals(collected, STREAM_PRELUDE + STREAM_FINAL_ANSWER);
+    // The text of the tool-calling cycle and the text of the answering cycle are told apart.
+    test:assertEquals(collected, STREAM_PRELUDE + CYCLE_TEXT_SEPARATOR + STREAM_FINAL_ANSWER);
 }
 
 @test:Config
