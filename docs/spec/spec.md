@@ -56,6 +56,11 @@ The conforming implementation of the specification is released and included in t
     * 5.6. [Agent identity](#56-agent-identity)
     * 5.7. [Custom agents](#57-custom-agents)
     * 5.8. [Traces and evaluation](#58-traces-and-evaluation)
+    * 5.9. [Agent skills](#59-agent-skills)
+        * 5.9.1. [Skill sources](#591-skill-sources)
+        * 5.9.2. [Loading and validation](#592-loading-and-validation)
+        * 5.9.3. [Progressive disclosure](#593-progressive-disclosure)
+        * 5.9.4. [Packaged skills](#594-packaged-skills)
 6. [Memory](#6-memory)
     * 6.1. [Memory type](#61-memory-type)
     * 6.2. [Short-term memory](#62-short-term-memory)
@@ -1255,6 +1260,7 @@ public type AgentConfiguration record {|
     SystemPrompt systemPrompt;
     ModelProvider model;
     (BaseToolKit|ToolConfig|FunctionTool)[] tools = [];
+    SkillSource[] skills?;
     INFER_TOOL_COUNT|int maxIter = INFER_TOOL_COUNT;
     boolean verbose = false;
     Memory? memory?;
@@ -1287,6 +1293,9 @@ The configuration fields have the following semantics.
   `ai:ToolConfig`, or a toolkit (see [Section 4](#4-tools)). Tools are registered in the agent's tool store at
   construction time; a tool that cannot be registered (e.g., a duplicate name) causes `init` to return an
   `ai:Error`.
+- `skills`: The skills available to the agent (see [Section 5.9](#59-agent-skills)). Only each skill's name and
+  description are added to the system prompt; its instructions and files are loaded on demand. When the field is
+  absent or empty, the agent adds nothing related to skills.
 - `maxIter`: The maximum number of reasoning-action cycles in a single run. One cycle is one call to the model
   plus the execution of every tool call returned in that response, so several tool calls proposed in one
   response count as a single iteration. When left as the default (`INFER_TOOL_COUNT`), the limit is
@@ -1692,8 +1701,21 @@ public type ParameterInfo record {|
     string parameterName;
 |};
 
+public enum SkillKind {
+    LOCAL_SKILL_SOURCE,
+    PACKAGED_SKILL_SOURCE,
+    INLINE_SKILL
+}
+
+public type SkillMetadata record {|
+    SkillKind kind;
+    string path?;
+    string name?;
+|};
+
 public type AgentMetadataConfig record {|
     ToolMetadata[] tools = [];
+    SkillMetadata[] skills = [];
     SystemPrompt systemPrompt?;
     ParameterInfo modelProvider?;
     ParameterInfo memory?;
@@ -1707,6 +1729,12 @@ The metadata is derived from the `ai:Agent` constructed in the class's `init` me
     - Toolkits are listed by variable name, or by type name when constructed inline. MCP toolkits have the kind
       `MCP_TOOLKIT` and other toolkits have the kind `TOOLKIT`.
     - Entries that cannot be resolved statically are omitted.
+- `skills` lists the entries of the agent's `skills` argument that can be identified statically:
+    - An inline mapping with a `path` field is a `LOCAL_SKILL_SOURCE`, one with a `resourcePath` field a
+      `PACKAGED_SKILL_SOURCE`, recorded with the value as `path` when it is a string literal or a constant. One with a
+      `name` field is an `INLINE_SKILL`, recorded with its `name`.
+    - A variable is classified by its type and recorded under its variable name as `name`.
+    - Entries that cannot be resolved statically, such as a path computed by a function call, are omitted.
 - `systemPrompt` is present only when both the role and the instructions are statically resolvable.
 - `modelProvider` and `memory` name the `init` parameters that supply the agent's model and memory, when the
   corresponding argument is a direct reference to an `init` parameter.
@@ -1824,6 +1852,107 @@ function testAgent(ai:ConversationThread thread) returns error? {
 
 isolated function loadThreads() returns map<[readonly & ai:ConversationThread]>|error =>
     ai:loadConversationThreads("tests/resources/eval-set.json");
+```
+
+### 5.9. Agent skills
+
+[Agent Skills](https://agentskills.io) package reusable instructions and reference material that teach an agent how
+to perform a specific kind of task. A skill is a directory with a `SKILL.md` file and optional `references/` and
+`assets/` directories. Skills are configured with the `skills` field of `ai:AgentConfiguration`.
+
+#### 5.9.1. Skill sources
+
+```ballerina
+public type LocalSkillSource record {|
+    string path;
+|};
+
+public type PackagedSkillSource record {|
+    string resourcePath;
+|};
+
+public type Skill record {|
+    string name;
+    string description;
+    string instructions;
+    map<string> resources = {};
+|};
+
+public type SkillSource LocalSkillSource|PackagedSkillSource|Skill;
+```
+
+- `ai:LocalSkillSource`: A skill directory, or a directory whose immediate sub-directories are skill directories, on
+  the file system. A relative `path` is resolved against the current working directory of the running program, not
+  against the source file or the project root, so the files must be deployed beside the program.
+- `ai:PackagedSkillSource`: A skill directory, or a directory of skills, in the package's `resources` directory, which
+  `bal build` bundles into the executable. `resourcePath` is relative to `resources` (see
+  [Section 5.9.4](#594-packaged-skills)).
+- `ai:Skill`: A skill defined inline. `resources` maps paths such as `references/notes.md` to their content.
+
+#### 5.9.2. Loading and validation
+
+Skills are loaded once, when the agent is initialized. Any error is returned from `init` as an `ai:Error`.
+
+- If the directory of a local or packaged source contains a `SKILL.md`, it is a single skill, and an invalid skill
+  fails `init`. Otherwise each immediate sub-directory that contains a `SKILL.md` is loaded as a skill; an invalid one
+  is skipped with a warning, so one broken skill does not disable the others.
+- A source path that does not exist fails `init`. A directory that exists but holds no skills logs a warning.
+- `SKILL.md` must begin with YAML frontmatter delimited by `---` lines, with non-empty `name` and `description`
+  strings. Other frontmatter keys are ignored. The rest of the file is the skill's instructions.
+- The skill's resources are the files directly inside its `references/` and `assets/` directories. They are listed
+  when the skill is loaded and read only when requested.
+- The other constraints of the Agent Skills specification are checked leniently, with a warning: a `name` of 1 to 64
+  lowercase letters, digits and single hyphens that matches the directory name, and a `description` of at most 1,024
+  characters.
+- Skill names must be unique across all sources. For a duplicate, the first skill in the order of `skills` is kept and
+  a warning is logged.
+
+#### 5.9.3. Progressive disclosure
+
+When at least one skill is loaded, the agent appends a `# Skills` section to the system prompt, after the role and
+instructions. It lists each skill's name and description in an `<available_skills>` XML element, with the text
+XML-escaped, and tells the model to activate a relevant skill before answering. The agent also registers two built-in
+tools; a user tool with either name fails `init`.
+
+- `__activate_skill__(name)`: Returns the skill's instructions, unescaped, in a `<skill_content name="...">` element,
+  followed by a `<skill_resources>` element listing its resources when it has any. An unknown name returns an error
+  that lists the available skill names, so the model can correct itself.
+- `__read_skill_resource__(skillName, resourcePath)`: Returns the content of one resource as text. The request is
+  rejected when the skill is unknown, the path does not start with `references/` or `assets/`, contains `..`, or is not
+  in the skill's list of resources, or when a local skill's file resolves outside its directory (for example through a
+  symbolic link). A binary resource is listed but reading it returns an error, since tool results are text.
+
+The skill tools only read data: they never require approval (see [Section 5.5](#55-human-in-the-loop-approval)). They
+count toward an inferred `maxIter`, and the names of the loaded skills are recorded as a `skills` attribute on the
+create-agent span. When no skill is loaded, the system prompt, the tools and the span are unchanged.
+
+#### 5.9.4. Packaged skills
+
+A packaged skill is read from the resources bundled into the executable, not from the file system, so it is found the
+same way wherever the program runs: with `bal run`, with `java -jar` from any directory, with `bal test`, and from a
+GraalVM native image. Nothing has to be deployed beside the program.
+
+- `resourcePath` is separated by `/` and must not be absolute or contain `..`; leading and trailing slashes are
+  ignored. An invalid path fails `init`.
+- The recommended layout is `resources/<package>/<agent>/skills/<skill-name>/`.
+- `bal build` merges the `resources` directories of the program and all its dependencies into one namespace. The
+  layout avoids clashes but does not isolate the skills: another package that packages files under the same path adds
+  them, so it can add files to a skill or skills to a directory of skills. Only a file that both packages hold is
+  resolved to one of them, and `bal build` warns about it. Depend only on packages you trust.
+
+```ballerina
+import ballerina/ai;
+
+// resources/finance_app/expenseAgent/skills/expense-report/SKILL.md, references/policy.md, ...
+final ai:Agent expenseAgent = check new (
+    systemPrompt = {role: "Finance Assistant", instructions: "Help employees with finance-related tasks."},
+    model = check ai:getDefaultModelProvider(),
+    skills = [
+        {resourcePath: "finance_app/expenseAgent/skills"},
+        {path: "./shared-skills"},
+        {name: "tone", description: "Tone of customer replies.", instructions: "Be polite and concise."}
+    ]
+);
 ```
 
 ## 6. Memory
