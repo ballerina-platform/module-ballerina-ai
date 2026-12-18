@@ -452,6 +452,9 @@ public isolated distinct class Agent {
     # (e.g. "Let me look that up") is streamed too; in a `stream<string, Error?>` it is separated from the next
     # cycle's text by a blank line. A streamed run makes progress only as the stream is
     # consumed; closing the stream before it ends abandons the run and the turn is not written to memory.
+    # Always read the stream to its end or close it: a `Resume` claims its pending approval when `run` returns, and
+    # gives it back only if the stream is closed before it is first read. A stream that is dropped without being
+    # read or closed loses the pending approval and leaves the run's observability span open.
     #
     # **Note:** Calls to this function using the same session ID must be invoked sequentially by the caller,
     # as this operation is not thread-safe.
