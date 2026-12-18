@@ -144,14 +144,16 @@ function unreachableLocalUrl() returns string|error {
 
 // Streams a single content chunk carrying a JSON summary of the request, so tests can check what was sent.
 function mockEchoStreamEvents(json payload, string? product, string? usageContext) returns http:SseEvent[] {
+    // Reading through the map gives `()` for an absent key; `hasTools` tells absent and null apart.
+    map<json> request = payload is map<json> ? payload : {};
     json summary = {
-        'stream: checkpanic payload.'stream,
-        hasTools: payload is map<json> && payload.hasKey("tools"),
-        tools: payload.tools is error ? () : checkpanic payload.tools,
-        functions: payload.functions is error ? () : checkpanic payload.functions,
-        stop: payload.stop is error ? () : checkpanic payload.stop,
-        temperature: payload.temperature is error ? () : checkpanic payload.temperature,
-        messages: payload.messages is error ? () : checkpanic payload.messages,
+        'stream: request["stream"],
+        hasTools: request.hasKey("tools"),
+        tools: request["tools"],
+        functions: request["functions"],
+        stop: request["stop"],
+        temperature: request["temperature"],
+        messages: request["messages"],
         product,
         usageContext
     };
