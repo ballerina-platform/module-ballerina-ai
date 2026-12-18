@@ -112,6 +112,8 @@ The `generateAsStream` method takes the same prompt as `generate` and streams ba
 
 Streaming produces text only. Structured types have no valid intermediate state, so use `generate` when a structured output is required.
 
+When the model stops before finishing its answer, because it reached its maximum number of tokens or its content filter stopped it, the stream ends with an `ai:LlmInvalidGenerationError` after the text received up to that point. Use `chatAsStream` to get the partial answer and its finish reason instead.
+
 ```ballerina
 public function main(string subject) returns error? {
     stream<string, ai:Error?> textStream = check model->generateAsStream(`Tell me a joke about ${subject}!`);
@@ -128,12 +130,12 @@ public function main(string subject) returns error? {
 
 The `chatAsStream` method accepts the same arguments as `chat` and streams back `ai:ChatMessageChunk` values, with one chunk per model event that carries something for the caller.
 
-Each chunk holds the fragment produced by that event:
+Each chunk holds the fragment produced by that event. A field that the event doesn't carry is absent, so read the fields with optional field access, such as `chunk?.content`:
 
-- **`content`** – The answer text fragment, or `()` for non-content chunks.
+- **`content`** – The answer text fragment.
 - **`reasoning`** – A reasoning/thinking fragment, where the provider supports it.
 - **`toolCalls`** – Incremental tool calls produced by the model.
-- **`finishReason`** – The reason the model stopped, which is `()` until the final chunk.
+- **`finishReason`** – The reason the model stopped, set only on the final chunk. A reason that is not one of the other `ai:FinishReason` values is reported as `ai:OTHER`.
 
 ```ballerina
 public function main(string subject) returns error? {
@@ -148,7 +150,7 @@ public function main(string subject) returns error? {
     string joke = "";
     check from ai:ChatMessageChunk chunk in chunkStream
         do {
-            string? content = chunk.content;
+            string? content = chunk?.content;
             if content is string {
                 io:print(content);
                 joke += content;
@@ -172,7 +174,7 @@ stream<ai:ChatMessageChunk, ai:Error?> chunkStream = check model->chatAsStream(u
 // Consume only the first chunk, then stop.
 record {|ai:ChatMessageChunk value;|}|ai:Error? first = chunkStream.next();
 if first is record {|ai:ChatMessageChunk value;|} {
-    io:println(first.value.content);
+    io:println(first.value?.content);
 }
 check chunkStream.close();
 ```

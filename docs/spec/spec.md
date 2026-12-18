@@ -455,10 +455,10 @@ returns.
 public type ChatMessageChunk record {|
     string id?;
     ASSISTANT role;
-    string? content = ();
-    string? reasoning = ();
-    ToolCallChunk[]? toolCalls = ();
-    FinishReason? finishReason = ();
+    string content?;
+    string reasoning?;
+    ToolCallChunk[] toolCalls?;
+    FinishReason finishReason?;
 |};
 
 public type ToolCallChunk record {|
@@ -472,9 +472,12 @@ public enum FinishReason {
     STOP = "stop",
     LENGTH = "length",
     TOOL_CALLS = "tool_calls",
-    CONTENT_FILTER = "content_filter"
+    CONTENT_FILTER = "content_filter",
+    OTHER = "other"
 }
 ```
+
+A field that a chunk doesn't carry is absent rather than `()`.
 
 * `id` identifies the response and is the same on every chunk of one response.
 * `content` and `reasoning` are fragments of the answer text and of the model's reasoning, where the provider supports
@@ -482,10 +485,13 @@ public enum FinishReason {
 * `toolCalls` holds tool-call fragments. The fragments of one call share an `index`, which keeps parallel calls apart.
   The call's `id` and `name` are sent on its first fragment, and its JSON `arguments` are split across fragments in
   order.
-* `finishReason` is set on the final chunk, mapped from the provider's own value.
+* `finishReason` is set on the final chunk, mapped from the provider's own value. A value with no matching member maps to
+  `OTHER`, so the final chunk always reaches the caller.
 
 `generateAsStream` streams the answer to a prompt as text fragments. It produces text only: a structured type has no
-valid intermediate value, so structured output uses `generate`.
+valid intermediate value, so structured output uses `generate`. When the model stops because of its token limit
+(`LENGTH`) or its content filter (`CONTENT_FILTER`), the stream MUST end with an `ai:LlmInvalidGenerationError` after
+the text received up to that point, so that an incomplete answer is never taken as complete.
 
 A provider MUST follow these rules for both streams:
 

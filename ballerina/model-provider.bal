@@ -119,8 +119,15 @@ public type Prompt object {
 # Projects a `ChatMessageChunk` stream onto its answer text, yielding each non-empty
 # `content` fragment and skipping tool-call, reasoning and finish-only chunks. Backs
 # `generateAsStream`; closing it closes the underlying chunk stream.
+#
+# A text stream has no other way to show that the answer is incomplete, so when the model stops
+# because of its token limit or its content filter, the stream ends with an `LlmInvalidGenerationError`
+# after the text received up to that point. The rest of the chunk stream is still read first, so the
+# response completes and its span records it.
 class TextContentIterator {
     private final stream<ChatMessageChunk, Error?> chunks;
+    // Set when the model stopped before finishing its answer; returned once the chunk stream ends.
+    private Error? incompleteAnswer = ();
 
     isolated function init(stream<ChatMessageChunk, Error?> chunks) {
         self.chunks = chunks;
@@ -130,9 +137,16 @@ class TextContentIterator {
         while true {
             record {|ChatMessageChunk value;|}|Error? next = self.chunks.next();
             if next !is record {|ChatMessageChunk value;|} {
-                return next;
+                Error? incompleteAnswer = self.incompleteAnswer;
+                return incompleteAnswer is Error ? incompleteAnswer : next;
             }
-            string? content = next.value.content;
+            if self.incompleteAnswer is Error {
+                // The answer has ended; read the rest of the response, such as its usage event.
+                continue;
+            }
+            ChatMessageChunk chunk = next.value;
+            self.incompleteAnswer = incompleteAnswerError(chunk?.finishReason);
+            string? content = chunk?.content;
             if content is string && content.length() > 0 {
                 return {value: content};
             }
@@ -142,6 +156,21 @@ class TextContentIterator {
     public isolated function close() returns Error? {
         return self.chunks.close();
     }
+}
+
+# Returns an error when `finishReason` shows that the model stopped before finishing its answer.
+#
+# + finishReason - The finish reason of a chunk, if it has one
+# + return - An `LlmInvalidGenerationError` for `LENGTH` and `CONTENT_FILTER`, otherwise `()`
+isolated function incompleteAnswerError(FinishReason? finishReason) returns Error? {
+    if finishReason == LENGTH {
+        return error LlmInvalidGenerationError(
+                "The answer is incomplete: the model reached its maximum number of tokens");
+    }
+    if finishReason == CONTENT_FILTER {
+        return error LlmInvalidGenerationError("The answer is incomplete: the model's content filter stopped it");
+    }
+    return ();
 }
 
 # Represents an extendable client for interacting with an AI model.
@@ -179,7 +208,9 @@ public type ModelProvider distinct isolated client object {
     # back the generated answer as text fragments.
     #
     # Streaming produces text only: structured types have no valid intermediate state, so use
-    # `generate` for structured output.
+    # `generate` for structured output. When the model stops before finishing its answer, because of
+    # its token limit or its content filter, the stream ends with an `LlmInvalidGenerationError`
+    # after the text received up to that point.
     #
     # The returned stream holds the HTTP connection to the model and the observability span open
     # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
@@ -551,7 +582,7 @@ public isolated distinct client class Wso2ModelProvider {
 #
 # Each `tool_calls` delta entry becomes a `ToolCallChunk` with the same `index`; `id` and
 # `name` are passed on as sent (only on the first fragment of a call) and `arguments` as raw
-# JSON-string fragments. The wire format has no reasoning field, so `reasoning` is always `()`.
+# JSON-string fragments. The wire format has no reasoning field, so `reasoning` is never set.
 #
 # + rawChunk - The raw, provider-specific chunk parsed from an SSE `data` payload
 # + return - The mapped chunk, `()` when the event carries nothing for the caller
@@ -582,7 +613,16 @@ isolated function mapWso2StreamChunk(Wso2StreamChunk rawChunk) returns ChatMessa
         return ();
     }
 
-    ChatMessageChunk chunk = {role: ASSISTANT, content, toolCalls, finishReason};
+    ChatMessageChunk chunk = {role: ASSISTANT};
+    if content is string {
+        chunk.content = content;
+    }
+    if toolCalls is ToolCallChunk[] {
+        chunk.toolCalls = toolCalls;
+    }
+    if finishReason is FinishReason {
+        chunk.finishReason = finishReason;
+    }
     string? id = rawChunk?.id;
     if id is string {
         chunk.id = id;
@@ -623,10 +663,10 @@ isolated function mapWso2StreamToolCall(Wso2StreamToolCall rawToolCall) returns 
 
 # Normalizes a raw WSO2 `finish_reason` value onto the shared `FinishReason` enum.
 # `function_call` (the legacy equivalent of `tool_calls`) is folded into `TOOL_CALLS`;
-# unrecognized reasons map to `()` rather than failing the stream.
+# any other reason maps to `OTHER`, so the final chunk still reaches the caller.
 #
 # + reason - The raw `finish_reason` string from the wire, if present
-# + return - The normalized `FinishReason`, or `()` if absent/unrecognized
+# + return - The normalized `FinishReason`, or `()` if absent
 isolated function mapWso2FinishReason(string? reason) returns FinishReason? {
     if reason is () {
         return ();
@@ -645,7 +685,7 @@ isolated function mapWso2FinishReason(string? reason) returns FinishReason? {
             return CONTENT_FILTER;
         }
         _ => {
-            return ();
+            return OTHER;
         }
     }
 }
@@ -777,11 +817,11 @@ class Wso2ChatStreamIterator {
 
     // Does the work of `collectOutput`; the caller must hold the lock.
     private isolated function collectOutputLocked(ChatMessageChunk chunk) {
-        string? content = chunk.content;
+        string? content = chunk?.content;
         if content is string {
             self.contentFragments.push(content);
         }
-        ToolCallChunk[]? toolCalls = chunk.toolCalls;
+        ToolCallChunk[]? toolCalls = chunk?.toolCalls;
         if toolCalls is () {
             return;
         }

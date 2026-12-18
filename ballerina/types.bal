@@ -266,15 +266,15 @@ public type ChatMessageChunk record {|
     string id?;
     # Role of the author of the message; set on every chunk
     ASSISTANT role;
-    # The answer text fragment for this chunk; `()` for non-content chunks
-    string? content = ();
+    # The answer text fragment for this chunk; absent on chunks without answer text
+    string content?;
     # Reasoning/thinking fragment (e.g. Anthropic `thinking_delta`, DeepSeek
-    # `reasoning_content`, Ollama `thinking`); `()` when absent or unsupported
-    string? reasoning = ();
-    # Incremental tool calls produced by the model; correlate fragments by `index`
-    ToolCallChunk[]? toolCalls = ();
-    # Reason the model stopped generating tokens; `()` until the final chunk
-    FinishReason? finishReason = ();
+    # `reasoning_content`, Ollama `thinking`); absent when the chunk has none or the provider doesn't support it
+    string reasoning?;
+    # Incremental tool calls produced by the model; correlate fragments by `index`. Absent on chunks without tool calls
+    ToolCallChunk[] toolCalls?;
+    # Reason the model stopped generating tokens; only set on the final chunk
+    FinishReason finishReason?;
 |};
 
 # An incremental tool call delivered within a streamed chunk. With parallel tool
@@ -299,5 +299,7 @@ public enum FinishReason {
     # The model called one or more tools
     TOOL_CALLS = "tool_calls",
     # Content was omitted due to a content-filter flag
-    CONTENT_FILTER = "content_filter"
+    CONTENT_FILTER = "content_filter",
+    # Any other reason the provider reports; the provider's own value is recorded on the trace span
+    OTHER = "other"
 }

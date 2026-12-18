@@ -805,15 +805,15 @@ function testWso2ModelProviderChatAsStreamWithUserMessage() returns error? {
     foreach ChatMessageChunk chunk in chunks {
         test:assertEquals(chunk.role, ASSISTANT);
         test:assertEquals(chunk.id, MOCK_STREAM_TEXT_ID);
-        test:assertTrue(chunk.toolCalls is (), "Expected no tool calls in a text stream");
-        test:assertTrue(chunk.reasoning is (), "Expected no reasoning in a WSO2 stream");
-        content += chunk.content ?: "";
+        test:assertTrue(chunk?.toolCalls is (), "Expected no tool calls in a text stream");
+        test:assertTrue(chunk?.reasoning is (), "Expected no reasoning in a WSO2 stream");
+        content += chunk?.content ?: "";
     }
     test:assertEquals(content, MOCK_CHAT_TEXT_RESPONSE);
-    test:assertEquals(chunks[0].content, "Hello! ");
-    test:assertEquals(chunks[0].finishReason, ());
-    test:assertEquals(chunks[2].content, ());
-    test:assertEquals(chunks[2].finishReason, STOP);
+    test:assertEquals(chunks[0]?.content, "Hello! ");
+    test:assertEquals(chunks[0]?.finishReason, ());
+    test:assertEquals(chunks[2]?.content, ());
+    test:assertEquals(chunks[2]?.finishReason, STOP);
 }
 
 @test:Config {
@@ -831,8 +831,8 @@ function testWso2ModelProviderChatAsStreamWithTools() returns error? {
     foreach ChatMessageChunk chunk in chunks {
         test:assertEquals(chunk.role, ASSISTANT);
         test:assertEquals(chunk.id, MOCK_STREAM_TOOL_ID);
-        test:assertEquals(chunk.content, ());
-        ToolCallChunk[]? toolCalls = chunk.toolCalls;
+        test:assertEquals(chunk?.content, ());
+        ToolCallChunk[]? toolCalls = chunk?.toolCalls;
         if toolCalls is ToolCallChunk[] {
             fragments.push(...toolCalls);
         }
@@ -854,8 +854,8 @@ function testWso2ModelProviderChatAsStreamWithTools() returns error? {
     map<json> parsedArguments = check arguments.fromJsonStringWithType();
     test:assertEquals(parsedArguments["query"], "test");
 
-    test:assertEquals(chunks[3].toolCalls, ());
-    test:assertEquals(chunks[3].finishReason, TOOL_CALLS);
+    test:assertEquals(chunks[3]?.toolCalls, ());
+    test:assertEquals(chunks[3]?.finishReason, TOOL_CALLS);
 }
 
 @test:Config {
@@ -867,7 +867,7 @@ function testWso2FinishReasonMapping() {
     test:assertEquals(mapWso2FinishReason("tool_calls"), TOOL_CALLS);
     test:assertEquals(mapWso2FinishReason("function_call"), TOOL_CALLS);
     test:assertEquals(mapWso2FinishReason("content_filter"), CONTENT_FILTER);
-    test:assertEquals(mapWso2FinishReason("some_new_reason"), ());
+    test:assertEquals(mapWso2FinishReason("some_new_reason"), OTHER);
     test:assertEquals(mapWso2FinishReason(()), ());
 }
 
@@ -881,9 +881,11 @@ function testWso2StreamChunkMapping() {
     test:assertEquals(mapWso2StreamChunk({id: "c1", choices: [{index: 0, delta: {"role": "assistant"}}]}), ());
     test:assertEquals(mapWso2StreamChunk({id: "c1", choices: [{index: 0, delta: {content: ""}}]}), ());
 
-    // An unknown finish reason maps to `()` instead of failing the stream.
-    test:assertEquals(mapWso2StreamChunk({id: "c1", choices: [{index: 0, delta: {}, finishReason: "new_reason"}]}), ());
-    ChatMessageChunk expectedContent = {role: ASSISTANT, content: "Hi"};
+    // An unknown finish reason maps to `OTHER`, so the final chunk still reaches the caller.
+    ChatMessageChunk expectedOther = {id: "c1", role: ASSISTANT, finishReason: OTHER};
+    test:assertEquals(mapWso2StreamChunk({id: "c1", choices: [{index: 0, delta: {}, finishReason: "new_reason"}]}),
+            expectedOther);
+    ChatMessageChunk expectedContent = {role: ASSISTANT, content: "Hi", finishReason: OTHER};
     test:assertEquals(mapWso2StreamChunk({choices: [{delta: {content: "Hi"}, finishReason: "new_reason"}]}),
             expectedContent);
 
@@ -927,7 +929,7 @@ function testWso2ModelProviderChatAsStreamMalformedChunk() returns error? {
     if first !is record {|ChatMessageChunk value;|} {
         test:assertFail("Expected the well-formed chunk before the malformed one");
     }
-    test:assertEquals(first.value.content, "partial");
+    test:assertEquals(first.value?.content, "partial");
 
     record {|ChatMessageChunk value;|}|Error? second = chunkStream.next();
     test:assertTrue(second is LlmInvalidResponseError, "Expected an `LlmInvalidResponseError` for a malformed chunk");
@@ -946,7 +948,7 @@ function testWso2ModelProviderChatAsStreamProviderError() returns error? {
     if first !is record {|ChatMessageChunk value;|} {
         test:assertFail("Expected the well-formed chunk before the provider error");
     }
-    test:assertEquals(first.value.content, "partial");
+    test:assertEquals(first.value?.content, "partial");
 
     record {|ChatMessageChunk value;|}|Error? second = chunkStream.next();
     if second !is LlmInvalidResponseError {
@@ -1031,7 +1033,7 @@ function testWso2ChatStreamEarlyClose() returns error? {
     if first !is record {|ChatMessageChunk value;|} {
         test:assertFail("Expected a chunk before closing the stream");
     }
-    test:assertEquals(first.value.content, "Hello! ");
+    test:assertEquals(first.value?.content, "Hello! ");
 
     check chunkStream.close();
     test:assertTrue(sseSource.isClosed(), "Expected closing the stream to close the SSE stream");
@@ -1062,7 +1064,7 @@ function testWso2ChatStreamWithoutDone() returns error? {
     if first !is record {|ChatMessageChunk value;|} {
         test:assertFail("Expected the chunk received before the stream was cut off");
     }
-    test:assertEquals(first.value.content, "partial");
+    test:assertEquals(first.value?.content, "partial");
     test:assertTrue(cutOffStream.next() is LlmConnectionError,
             "Expected an `LlmConnectionError` for a stream that ends before it completes");
     test:assertTrue(cutOffStream.next() is (), "Expected the stream to end after an error");
@@ -1082,7 +1084,7 @@ function testWso2ChatStreamDroppedConnection() returns error? {
     if first !is record {|ChatMessageChunk value;|} {
         test:assertFail("Expected the chunk received before the connection dropped");
     }
-    test:assertEquals(first.value.content, "partial");
+    test:assertEquals(first.value?.content, "partial");
     test:assertTrue(chunkStream.next() is LlmConnectionError,
             "Expected an `LlmConnectionError` when the connection drops");
     test:assertTrue(chunkStream.next() is (), "Expected the stream to end after an error");
@@ -1168,8 +1170,8 @@ function assembleAssistantMessage(ChatMessageChunk[] chunks) returns ChatAssista
     string content = "";
     map<AssembledToolCall> calls = {};
     foreach ChatMessageChunk chunk in chunks {
-        content += chunk.content ?: "";
-        foreach ToolCallChunk fragment in chunk.toolCalls ?: [] {
+        content += chunk?.content ?: "";
+        foreach ToolCallChunk fragment in chunk?.toolCalls ?: [] {
             string key = fragment.index.toString();
             AssembledToolCall call = calls[key] ?: {index: fragment.index, id: (), name: "", arguments: ""};
             call.id = fragment?.id ?: call.id;
@@ -1213,8 +1215,8 @@ function testWso2ModelProviderChatAsStreamWithParallelToolCalls() returns error?
     ToolCallChunk[] fragments = [];
     foreach ChatMessageChunk chunk in chunks {
         test:assertEquals(chunk.id, MOCK_STREAM_TOOL_ID);
-        test:assertEquals(chunk.content, ());
-        ToolCallChunk[] chunkToolCalls = chunk.toolCalls ?: [];
+        test:assertEquals(chunk?.content, ());
+        ToolCallChunk[] chunkToolCalls = chunk?.toolCalls ?: [];
         fragments.push(...chunkToolCalls);
     }
     test:assertEquals(fragments, [
@@ -1225,7 +1227,7 @@ function testWso2ModelProviderChatAsStreamWithParallelToolCalls() returns error?
         {index: 1, arguments: "\"London\"}"},
         {index: 0, arguments: "\"test\"}"}
     ]);
-    test:assertEquals(chunks[6].finishReason, TOOL_CALLS);
+    test:assertEquals(chunks[6]?.finishReason, TOOL_CALLS);
 
     // The fragments assemble into the same function calls that `chat` returns for this request.
     ChatAssistantMessage assembled = check assembleAssistantMessage(chunks);
@@ -1488,7 +1490,7 @@ isolated function streamText(Wso2ModelProvider provider, boolean useGenerate) re
     stream<ChatMessageChunk, Error?> chunks = check provider->chatAsStream({role: USER, content: "Hello"});
     check from ChatMessageChunk chunk in chunks
         do {
-            text += chunk.content ?: "";
+            text += chunk?.content ?: "";
         };
     return text;
 }
@@ -1549,7 +1551,7 @@ function testWso2ChatStreamReadErrorAfterFinishReason() returns error? {
     [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [chunkStream, iterator] = newChunkStream(sseSource);
     ChatMessageChunk[] chunks = check collectChunks(chunkStream);
     test:assertEquals(chunks.length(), 3);
-    test:assertEquals(chunks[2].finishReason, STOP);
+    test:assertEquals(chunks[2]?.finishReason, STOP);
     test:assertTrue(sseSource.isClosed(), "Expected the SSE stream to be closed");
     test:assertEquals(iterator.outputMessage(), {role: ASSISTANT, content: MOCK_CHAT_TEXT_RESPONSE, toolCalls: ()});
 }
@@ -1596,4 +1598,69 @@ function testWso2ChatStreamDoesNotKeepOutputWhenNotRecording() returns error? {
     ChatMessageChunk[] chunks = check collectChunks(chunkStream);
     test:assertTrue(chunks.length() > 0);
     test:assertEquals(iterator.outputMessage(), ());
+}
+
+// Runs `TextContentIterator` over `chunks` and returns the text it yields and how it ended.
+function readTextStream(ChatMessageChunk[] chunks) returns [string[], Error?] {
+    stream<ChatMessageChunk, Error?> chunkStream = chunks.toStream();
+    stream<string, Error?> textStream = new (new TextContentIterator(chunkStream));
+    string[] fragments = [];
+    while true {
+        record {|string value;|}|Error? next = textStream.next();
+        if next !is record {|string value;|} {
+            return [fragments, next];
+        }
+        fragments.push(next.value);
+    }
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testTextStreamEndsWithErrorWhenAnswerIsIncomplete() {
+    // A complete answer ends normally.
+    [string[], Error?] [stopped, stopEnd] = readTextStream([
+        {role: ASSISTANT, content: "Hello"},
+        {role: ASSISTANT, content: " world", finishReason: STOP}
+    ]);
+    test:assertEquals(stopped, ["Hello", " world"]);
+    test:assertEquals(stopEnd, ());
+
+    // The token limit: the text received is delivered, then the stream fails. The usage-only
+    // chunk after the finish reason is still read and yields nothing.
+    [string[], Error?] [cut, cutEnd] = readTextStream([
+        {role: ASSISTANT, content: "Hello"},
+        {role: ASSISTANT, content: " wor", finishReason: LENGTH},
+        {role: ASSISTANT, content: "ignored"}
+    ]);
+    test:assertEquals(cut, ["Hello", " wor"]);
+    if cutEnd !is LlmInvalidGenerationError {
+        test:assertFail("Expected an `LlmInvalidGenerationError` when the answer hits the token limit");
+    }
+    test:assertTrue(cutEnd.message().includes("maximum number of tokens"));
+
+    // The content filter, on a finish-only chunk.
+    [string[], Error?] [filtered, filteredEnd] = readTextStream([
+        {role: ASSISTANT, content: "Hello"},
+        {role: ASSISTANT, finishReason: CONTENT_FILTER}
+    ]);
+    test:assertEquals(filtered, ["Hello"]);
+    if filteredEnd !is LlmInvalidGenerationError {
+        test:assertFail("Expected an `LlmInvalidGenerationError` when the content filter stops the answer");
+    }
+    test:assertTrue(filteredEnd.message().includes("content filter"));
+
+    // Tool calls and unknown reasons don't make the text incomplete.
+    [string[], Error?] [other, otherEnd] = readTextStream([{role: ASSISTANT, content: "Hi", finishReason: OTHER}]);
+    test:assertEquals(other, ["Hi"]);
+    test:assertEquals(otherEnd, ());
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testChatMessageChunkLeavesOutAbsentFields() returns error? {
+    // Fields a chunk doesn't carry are absent, so they don't appear in its JSON.
+    ChatMessageChunk? chunk = check mapWso2StreamChunk({id: "c1", choices: [{index: 0, delta: {content: "Hi"}}]});
+    test:assertEquals(chunk.toJson(), {id: "c1", role: "assistant", content: "Hi"});
 }

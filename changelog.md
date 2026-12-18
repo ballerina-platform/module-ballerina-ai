@@ -7,7 +7,8 @@ This file documents all significant changes made to the Ballerina AI package acr
 ### Added
 - Add `chatAsStream` and `generateAsStream` to `ai:ModelProvider`, with `ai:ChatMessageChunk`, `ai:ToolCallChunk` and
   `ai:FinishReason`, and implement them in `ai:Wso2ModelProvider`. This is a breaking change for custom
-  `ai:ModelProvider` implementations, which must implement both methods
+  `ai:ModelProvider` implementations, which must implement both methods. A text stream from `generateAsStream`
+  ends with an `ai:LlmInvalidGenerationError` when the model stops at its token limit or its content filter
 - [Add `A2aToolKit` to expose a remote A2A agent as a single tool for an agent](https://github.com/ballerina-platform/ballerina-library/issues/9912)
 
 ### Fixed
