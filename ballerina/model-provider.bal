@@ -240,13 +240,52 @@ public isolated distinct client class Wso2ModelProvider {
             @display {label: "Temperature"} decimal temperature = DEFAULT_TEMPERATURE,
             @display {label: "Generator Configuration"} readonly & GeneratorConfig generatorConfig = DEFAULT_GENERATOR_CONFIG,
             @display {label: "Connection Configuration"} *ConnectionConfig connectionConfig) returns Error? {
-        intelligence:ConnectionConfig intelligenceConfig = {...connectionConfig, auth: {token: accessToken}};
+        intelligence:ConnectionConfig intelligenceConfig = {
+            auth: {
+                token: accessToken
+            },
+            httpVersion: connectionConfig.httpVersion,
+            http1Settings: connectionConfig.http1Settings,
+            http2Settings: connectionConfig.http2Settings,
+            timeout: connectionConfig.timeout,
+            forwarded: connectionConfig.forwarded,
+            poolConfig: connectionConfig.poolConfig,
+            cache: connectionConfig.cache,
+            compression: connectionConfig.compression,
+            circuitBreaker: connectionConfig.circuitBreaker,
+            retryConfig: connectionConfig.retryConfig,
+            responseLimits: connectionConfig.responseLimits,
+            secureSocket: connectionConfig.secureSocket,
+            proxy: connectionConfig.proxy,
+            validation: connectionConfig.validation
+        };
         intelligence:Client|error llmClient = new (config = intelligenceConfig, serviceUrl = serviceUrl);
         if llmClient is error {
             return error Error("Failed to initialize Wso2ModelProvider", llmClient);
         }
 
-        http:ClientConfiguration streamClientConfig = {...connectionConfig, auth: {token: accessToken}};
+        // The generated `intelligence:Client` can only return a parsed response, so streaming uses a
+        // plain `http:Client` with the same connection configuration. Without a `poolConfig`, both
+        // clients share the HTTP module's global connection pool.
+        http:ClientConfiguration streamClientConfig = {
+            auth: {
+                token: accessToken
+            },
+            httpVersion: connectionConfig.httpVersion,
+            http1Settings: connectionConfig.http1Settings,
+            http2Settings: connectionConfig.http2Settings,
+            timeout: connectionConfig.timeout,
+            forwarded: connectionConfig.forwarded,
+            poolConfig: connectionConfig.poolConfig,
+            cache: connectionConfig.cache,
+            compression: connectionConfig.compression,
+            circuitBreaker: connectionConfig.circuitBreaker,
+            retryConfig: connectionConfig.retryConfig,
+            responseLimits: connectionConfig.responseLimits,
+            secureSocket: connectionConfig.secureSocket,
+            proxy: connectionConfig.proxy,
+            validation: connectionConfig.validation
+        };
         http:Client|error streamHttpClient = new (serviceUrl, streamClientConfig);
         if streamHttpClient is error {
             return error Error("Failed to initialize Wso2ModelProvider", streamHttpClient);
