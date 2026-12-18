@@ -800,26 +800,6 @@ isolated function newRunLoop(Agent agent, string instruction, string|Prompt quer
         sessionId, 0, [], [], runStartTime, "Agent execution paused for human approval");
 }
 
-# Resume the agent for a given session using the human's decisions on one or more previously
-# paused tool calls.
-#
-# + agent - Agent to be executed
-# + pendingApproval - The persisted state of the paused execution
-# + suppliedDecisions - The human's decisions for this resume call, keyed by `ApprovalRequest.id`
-# + maxIter - No. of max iterations that agent will run to execute the task
-# + verbose - If true, then print the reasoning steps
-# + agentId - Optional agent identity
-# + sessionId - The ID associated with the memory
-# + context - Context values to be used by the agent to execute the task
-# + responseSchema - Structured-output schema for this resume, derived from the caller's `td`
-# + return - Returns the execution steps tracing the agent's reasoning and outputs from the tools
-isolated function resumeRun(Agent agent, PendingApproval pendingApproval, map<HumanDecision> suppliedDecisions,
-        int maxIter, boolean verbose, string? agentId, string sessionId = DEFAULT_SESSION_ID, Context context = new,
-        ResponseSchema? responseSchema = ())
-        returns ExecutionTrace =>
-    executeAgentLoop(newResumeLoop(agent, pendingApproval, suppliedDecisions, maxIter, verbose, agentId, sessionId,
-            context, responseSchema));
-
 # Prepares the reasoning-action loop that resumes a paused run, without running any of it. Driven
 # to completion by `executeAgentLoop` for `Agent.run`, or one step at a time by `Agent.runAsStream`.
 #
@@ -867,7 +847,7 @@ isolated function newResumeLoop(Agent agent, PendingApproval pendingApproval, ma
         pendingApproval.startTime, "Agent execution paused again for human approval");
 }
 
-# Drives the agent's step-by-step reasoning loop shared by `run` and `resumeRun` to completion.
+# Drives the agent's step-by-step reasoning loop shared by a fresh run and a resume, to completion.
 #
 # + agentLoop - The loop prepared for this call by `newRunLoop` or `newResumeLoop`
 # + return - Returns the execution steps tracing the agent's reasoning and outputs from the tools

@@ -814,7 +814,7 @@ public isolated distinct class Agent {
     #
     # + executionId - Identifier of the logical execution this outcome belongs to
     # + userMessage - The turn's user message, for the returned `Trace`
-    # + executionTrace - The trace produced by `run`/`resumeRun` for this call
+    # + executionTrace - The trace produced by driving the prepared execution's loop for this call
     # + startTime - The logical run's start time, for the returned `Trace`
     # + td - Type descriptor specifying the expected return type format
     # + span - Observability span for this call, closed with the outcome
