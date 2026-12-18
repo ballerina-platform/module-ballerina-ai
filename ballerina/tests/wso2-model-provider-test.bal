@@ -767,9 +767,11 @@ class TrackingChunkIterator {
 }
 
 // Opens a chunk stream over `sseSource` the same way `chatAsStream` does after the SSE connection opens.
-function newChunkStream(MockSseEventIterator sseSource) returns [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] {
+// The output is recorded by default, as it is when tracing is enabled, so tests can check it.
+function newChunkStream(MockSseEventIterator sseSource, boolean recordOutput = true)
+        returns [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] {
     Wso2ChatStreamIterator iterator = new (new stream<http:SseEvent, error?>(sseSource),
-        observe:createChatSpan(WSO2_DEFAULT_MODEL));
+        observe:createChatSpan(WSO2_DEFAULT_MODEL), recordOutput);
     return [new stream<ChatMessageChunk, Error?>(iterator), iterator];
 }
 
@@ -1442,9 +1444,9 @@ function testWso2StreamToolCallChunkMapping() returns error? {
 }
 function testStreamedToolCallsToFunctionCalls() {
     test:assertEquals(toFunctionCalls([
-        {index: 2, id: "call_c", name: "c", arguments: "{\"x\":1}"},
-        {index: 0, id: "call_a", name: "a", arguments: ""},
-        {index: 1, name: "b", arguments: "{\"cut off"}
+        {index: 2, id: "call_c", name: "c", argumentFragments: ["{\"x\"", ":1}"]},
+        {index: 0, id: "call_a", name: "a"},
+        {index: 1, name: "b", argumentFragments: ["{\"cut off"]}
     ]), [
         // An empty argument string means no arguments.
         {name: "a", arguments: {}, id: "call_a"},
@@ -1500,4 +1502,98 @@ function testWso2ModelProviderAgentStillUsesChatWithStreamingSupport() returns e
     string|Error result = agent.run("Delete the file /tmp/old-report.txt, transfer 5000 to Alice, and transfer 50 to Bob.",
         "wso2-provider-streaming-regression-session");
     test:assertTrue(result is ApprovalRequiredError, "Expected the same approval pause as without streaming");
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2StreamChunkWithExplicitNulls() returns error? {
+    // Gateways send an explicit `null` for fields that don't apply to an event; it must not fail the chunk.
+    Wso2StreamChunk usageOnly = check jsondata:parseString(
+        string `{"id":"c1","model":null,"choices":null,"usage":{"prompt_tokens":3,"completion_tokens":5},"error":null}`);
+    test:assertEquals(usageOnly?.usage?.completionTokens, 5);
+    test:assertEquals(mapWso2StreamChunk(usageOnly), ());
+
+    Wso2StreamChunk filtered = check jsondata:parseString(
+        string `{"id":null,"choices":[{"index":null,"delta":null,"finish_reason":"content_filter"}]}`);
+    test:assertEquals(mapWso2StreamChunk(filtered), <ChatMessageChunk>{role: ASSISTANT, finishReason: CONTENT_FILTER});
+
+    Wso2StreamChunk nullToolCallFields = check jsondata:parseString(string `{"choices":[{"delta":{"content":null,
+        "tool_calls":[{"index":0,"id":null,"type":null,"function":{"name":null,"arguments":"{}"}}]}}]}`);
+    test:assertEquals(mapWso2StreamChunk(nullToolCallFields), <ChatMessageChunk>{role: ASSISTANT, toolCalls: [{index: 0, arguments: "{}"}]});
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ChatStreamWithExplicitNullEvents() returns error? {
+    // A stream whose final usage event has `"choices":null` still completes with all its chunks.
+    http:SseEvent[] events = mockTextStreamEvents();
+    http:SseEvent done = events.pop();
+    events.push({data: string `{"id":"${MOCK_STREAM_TEXT_ID}","choices":null,"usage":{"prompt_tokens":1}}`}, done);
+    MockSseEventIterator sseSource = new (events);
+    [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [chunkStream, _] = newChunkStream(sseSource);
+    ChatMessageChunk[] chunks = check collectChunks(chunkStream);
+    test:assertEquals(chunks.length(), 3);
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ChatStreamReadErrorAfterFinishReason() returns error? {
+    // The connection fails after the finish reason but before `[DONE]`: the whole answer was delivered,
+    // so the stream ends normally.
+    http:SseEvent[] events = mockTextStreamEvents();
+    _ = events.pop();
+    MockSseEventIterator sseSource = new (events, dropConnection = true);
+    [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [chunkStream, iterator] = newChunkStream(sseSource);
+    ChatMessageChunk[] chunks = check collectChunks(chunkStream);
+    test:assertEquals(chunks.length(), 3);
+    test:assertEquals(chunks[2].finishReason, STOP);
+    test:assertTrue(sseSource.isClosed(), "Expected the SSE stream to be closed");
+    test:assertEquals(iterator.outputMessage(), {role: ASSISTANT, content: MOCK_CHAT_TEXT_RESPONSE, toolCalls: ()});
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2StreamErrorMessage() {
+    test:assertEquals(wso2StreamErrorMessage({message: "quota exceeded", code: 429}), "quota exceeded");
+    test:assertEquals(wso2StreamErrorMessage("rate limited"), "rate limited");
+    test:assertEquals(wso2StreamErrorMessage({code: 500}),
+            "The model returned an error while streaming the response: {\"code\":500}");
+    test:assertEquals(wso2StreamErrorMessage(""),
+            "The model returned an error while streaming the response: \"\"");
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ChatStreamPlainStringProviderError() returns error? {
+    MockSseEventIterator sseSource = new ([
+        {data: string `{"id":"chatcmpl-err","choices":[{"index":0,"delta":{"content":"partial"}}]}`},
+        {data: string `{"error":"rate limited"}`}
+    ]);
+    [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [chunkStream, _] = newChunkStream(sseSource);
+    record {|ChatMessageChunk value;|}|Error? first = chunkStream.next();
+    test:assertTrue(first is record {|ChatMessageChunk value;|}, "Expected the chunk before the error");
+    record {|ChatMessageChunk value;|}|Error? second = chunkStream.next();
+    if second !is LlmInvalidResponseError {
+        test:assertFail("Expected an `LlmInvalidResponseError` for a plain-string provider error");
+    }
+    test:assertEquals(second.message(), "rate limited");
+    test:assertTrue(sseSource.isClosed(), "Expected the SSE stream to be closed after an error");
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testWso2ChatStreamDoesNotKeepOutputWhenNotRecording() returns error? {
+    // With tracing disabled the output isn't kept, but every chunk still reaches the caller.
+    MockSseEventIterator sseSource = new (mockParallelToolCallStreamEvents());
+    [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [chunkStream, iterator] =
+        newChunkStream(sseSource, recordOutput = false);
+    ChatMessageChunk[] chunks = check collectChunks(chunkStream);
+    test:assertTrue(chunks.length() > 0);
+    test:assertEquals(iterator.outputMessage(), ());
 }
