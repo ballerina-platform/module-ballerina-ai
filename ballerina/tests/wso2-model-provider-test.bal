@@ -1600,10 +1600,10 @@ function testWso2ChatStreamDoesNotKeepOutputWhenNotRecording() returns error? {
     test:assertEquals(iterator.outputMessage(), ());
 }
 
-// Runs `TextContentIterator` over `chunks` and returns the text it yields and how it ended.
+// Runs `toTextStream` over `chunks` and returns the text it yields and how it ended.
 function readTextStream(ChatMessageChunk[] chunks) returns [string[], Error?] {
     stream<ChatMessageChunk, Error?> chunkStream = chunks.toStream();
-    stream<string, Error?> textStream = new (new TextContentIterator(chunkStream));
+    stream<string, Error?> textStream = toTextStream(chunkStream);
     string[] fragments = [];
     while true {
         record {|string value;|}|Error? next = textStream.next();
@@ -1663,4 +1663,21 @@ function testChatMessageChunkLeavesOutAbsentFields() returns error? {
     // Fields a chunk doesn't carry are absent, so they don't appear in its JSON.
     ChatMessageChunk? chunk = check mapWso2StreamChunk({id: "c1", choices: [{index: 0, delta: {content: "Hi"}}]});
     test:assertEquals(chunk.toJson(), {id: "c1", role: "assistant", content: "Hi"});
+}
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testToTextStreamCloseClosesChunkStream() returns error? {
+    MockSseEventIterator sseSource = new (mockTextStreamEvents());
+    [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [chunkStream, _] = newChunkStream(sseSource);
+    stream<string, Error?> textStream = toTextStream(chunkStream);
+
+    record {|string value;|}|Error? first = textStream.next();
+    if first !is record {|string value;|} {
+        test:assertFail("Expected a text fragment before closing the stream");
+    }
+    test:assertEquals(first.value, "Hello! ");
+    check textStream.close();
+    test:assertTrue(sseSource.isClosed(), "Expected closing the text stream to close the SSE stream");
 }

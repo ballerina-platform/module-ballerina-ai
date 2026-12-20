@@ -158,6 +158,20 @@ class TextContentIterator {
     }
 }
 
+# Converts the chunk stream of a response into a stream of the answer's text fragments. A model provider
+# can implement `generateAsStream` with it, on top of the chunk stream it builds for its streaming API.
+#
+# The text stream yields each non-empty `content` fragment and skips reasoning, tool-call and finish-only
+# chunks. When the model stops before finishing its answer, because of its token limit (`LENGTH`) or its
+# content filter (`CONTENT_FILTER`), the text stream ends with an `LlmInvalidGenerationError` after the
+# text received up to that point. Closing the text stream closes the chunk stream.
+#
+# + chunks - The chunk stream of a response
+# + return - The text fragments of the answer
+public isolated function toTextStream(stream<ChatMessageChunk, Error?> chunks) returns stream<string, Error?> {
+    return new stream<string, Error?>(new TextContentIterator(chunks));
+}
+
 # Returns an error when `finishReason` shows that the model stopped before finishing its answer.
 #
 # + finishReason - The finish reason of a chunk, if it has one
@@ -481,7 +495,7 @@ public isolated distinct client class Wso2ModelProvider {
 
         stream<ChatMessageChunk, Error?> chunks =
             check self.openChunkStream(WSO2_CHAT_COMPLETIONS_PATH, wso2ChatHeaders(), request, span);
-        return new stream<string, Error?>(new TextContentIterator(chunks));
+        return toTextStream(chunks);
     }
 
     // Opens the SSE stream for `request` at `path`. The span is closed here if the connection fails,

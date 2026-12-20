@@ -164,9 +164,10 @@ public isolated client class MyModelProvider {
     } external;
 
     isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
-        // Call the LLM's streaming API and yield the text fragments of its answer.
-        string[] fragments = ["..."];
-        return fragments.toStream();
+        // Call the LLM's streaming API with the prompt, map its events to chunks as `chatAsStream` does,
+        // and keep only the answer text.
+        ai:ChatMessageChunk[] chunks = [{role: ai:ASSISTANT, content: "...", finishReason: ai:STOP}];
+        return ai:toTextStream(chunks.toStream());
     }
 }
 ```
@@ -492,6 +493,13 @@ A field that a chunk doesn't carry is absent rather than `()`.
 valid intermediate value, so structured output uses `generate`. When the model stops because of its token limit
 (`LENGTH`) or its content filter (`CONTENT_FILTER`), the stream MUST end with an `ai:LlmInvalidGenerationError` after
 the text received up to that point, so that an incomplete answer is never taken as complete.
+
+A provider can implement `generateAsStream` with `toTextStream`, which turns the chunk stream of a response into its
+text fragments and applies these rules:
+
+```ballerina
+public isolated function toTextStream(stream<ChatMessageChunk, Error?> chunks) returns stream<string, Error?>;
+```
 
 A provider MUST follow these rules for both streams:
 
