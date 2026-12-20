@@ -137,8 +137,10 @@ class TextContentIterator {
         while true {
             record {|ChatMessageChunk value;|}|Error? next = self.chunks.next();
             if next !is record {|ChatMessageChunk value;|} {
+                // An error from the stream itself, such as one the model sent, carries more detail than
+                // the incomplete-answer error, so it takes priority.
                 Error? incompleteAnswer = self.incompleteAnswer;
-                return incompleteAnswer is Error ? incompleteAnswer : next;
+                return next is () && incompleteAnswer is Error ? incompleteAnswer : next;
             }
             if self.incompleteAnswer is Error {
                 // The answer has ended; read the rest of the response, such as its usage event.
@@ -446,14 +448,6 @@ public isolated distinct client class Wso2ModelProvider {
     # + return - A stream of assistant message chunks or an error in-case of failures
     isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [], string? stop = ())
             returns stream<ChatMessageChunk, Error?>|Error {
-        observe:ChatSpan span = observe:createChatSpan(WSO2_DEFAULT_MODEL);
-        span.addProvider("WSO2");
-        if stop is string {
-            span.addStopSequence(stop);
-        }
-        span.addTemperature(self.temperature);
-        span.addInputMessages(convertMessageToJson(messages));
-
         intelligence:CreateChatCompletionRequest request = {
             stop,
             messages: self.mapToChatCompletionRequestMessage(messages),
@@ -462,6 +456,27 @@ public isolated distinct client class Wso2ModelProvider {
         };
         if tools.length() > 0 {
             request.tools = self.mapToChatCompletionTools(tools);
+        }
+        // The span stays open while the stream is read, so it's started on a separate strand. Started on the
+        // caller's strand, it would still be the strand's current span when this method returns, and the
+        // caller's later spans would be nested under it.
+        future<stream<ChatMessageChunk, Error?>|Error> opened = start self.openChatStream(request.cloneReadOnly(),
+                convertMessageToJson(messages).cloneReadOnly(), tools.cloneReadOnly(), stop);
+        return wait opened;
+    }
+
+    // Starts the chat span and opens the chat stream; `chatAsStream` runs it on a separate strand.
+    private isolated function openChatStream(intelligence:CreateChatCompletionRequest & readonly request,
+            json & readonly inputMessages, ChatCompletionFunctions[] & readonly tools, string? stop)
+            returns stream<ChatMessageChunk, Error?>|Error {
+        observe:ChatSpan span = observe:createChatSpan(WSO2_DEFAULT_MODEL);
+        span.addProvider("WSO2");
+        if stop is string {
+            span.addStopSequence(stop);
+        }
+        span.addTemperature(self.temperature);
+        span.addInputMessages(inputMessages);
+        if tools.length() > 0 {
             span.addTools(tools);
         }
         return self.openChunkStream(WSO2_CHAT_COMPLETIONS_PATH, wso2ChatHeaders(), request, span);
@@ -477,11 +492,21 @@ public isolated distinct client class Wso2ModelProvider {
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
     isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        DocumentContentPart[]|Error content = generateChatCreationContent(prompt);
+        // Started on a separate strand for the same reason as `chatAsStream`.
+        future<stream<string, Error?>|Error> opened =
+            start self.openGenerateStream(content is Error ? content : content.cloneReadOnly());
+        return wait opened;
+    }
+
+    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it on a
+    // separate strand.
+    private isolated function openGenerateStream(DocumentContentPart[] & readonly|Error content)
+            returns stream<string, Error?>|Error {
         observe:GenerateContentSpan span = observe:createGenerateContentSpan(WSO2_DEFAULT_MODEL);
         span.addTemperature(self.temperature);
         span.addProvider("WSO2");
 
-        DocumentContentPart[]|Error content = generateChatCreationContent(prompt);
         if content is Error {
             span.close(content);
             return content;
@@ -920,20 +945,34 @@ class Wso2ChatStreamIterator {
             self.span.addOutputMessages(output);
         }
         if err is Error {
-            self.span.close(err);
+            closeStreamSpan(self.span, err);
             return;
         }
         if closeErr is () {
-            self.span.close();
+            closeStreamSpan(self.span);
             return;
         }
         Error closeError = error LlmConnectionError("Error while closing the streaming response", closeErr);
         if reportCloseError {
-            self.span.close(closeError);
+            closeStreamSpan(self.span, closeError);
             return closeError;
         }
         log:printWarn("Failed to close the completed streaming response from the model", closeError);
-        self.span.close();
+        closeStreamSpan(self.span);
+    }
+}
+
+# Closes the span of a streamed response on a separate strand. Closing a span makes its parent the
+# current span of the strand that closes it, so closing it on the strand that reads the stream would
+# nest that strand's later spans under the call that opened the stream.
+#
+# + span - The span of the streamed response
+# + err - The error the stream ended with, if any
+isolated function closeStreamSpan(observe:LlmSpan span, error? err = ()) {
+    future<()> closed = start span.close(err);
+    error? result = wait closed;
+    if result is error {
+        log:printError("Failed to close the span of a streaming response", result);
     }
 }
 

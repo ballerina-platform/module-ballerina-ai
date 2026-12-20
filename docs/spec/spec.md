@@ -486,8 +486,8 @@ A field that a chunk doesn't carry is absent rather than `()`.
 * `toolCalls` holds tool-call fragments. The fragments of one call share an `index`, which keeps parallel calls apart.
   The call's `id` and `name` are sent on its first fragment, and its JSON `arguments` are split across fragments in
   order.
-* `finishReason` is set on the final chunk, mapped from the provider's own value. A value with no matching member maps to
-  `OTHER`, so the final chunk always reaches the caller.
+* `finishReason` is set on the final chunk. A provider maps its own reasons onto the `FinishReason` members, and maps a
+  reason with no matching member to `OTHER`, so the final chunk always reaches the caller.
 
 `generateAsStream` streams the answer to a prompt as text fragments. It produces text only: a structured type has no
 valid intermediate value, so structured output uses `generate`. When the model stops because of its token limit
@@ -508,6 +508,10 @@ A provider MUST follow these rules for both streams:
 * An error the model reports during the stream MUST end the stream with an `ai:Error` that carries the model's message.
 * A stream holds its connection to the model, and its observability span, until it is read to the end or closed. A
   caller that stops reading early MUST call `close()` on the stream.
+* A provider MUST NOT change the current span of the caller's strand, either when the method returns or when the stream
+  ends, or the caller's later spans are nested under the stream's span or its call. Starting the span and opening the
+  stream on a separate strand (a `start`ed function), and closing the span on a separate strand as well, keeps the
+  caller's strand unchanged.
 
 ## 3. Embedding providers
 

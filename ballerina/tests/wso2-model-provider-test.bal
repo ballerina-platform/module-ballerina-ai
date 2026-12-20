@@ -1681,3 +1681,27 @@ function testToTextStreamCloseClosesChunkStream() returns error? {
     check textStream.close();
     test:assertTrue(sseSource.isClosed(), "Expected closing the text stream to close the SSE stream");
 }
+
+@test:Config {
+    groups: ["wso2-model-provider", "wso2-stream"]
+}
+function testTextStreamKeepsProviderErrorAfterIncompleteFinish() returns error? {
+    // The model stops at its token limit, then sends an error: the model's error is reported,
+    // not the generic incomplete-answer error.
+    MockSseEventIterator sseSource = new ([
+        {data: string `{"id":"c1","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":"length"}]}`},
+        {data: string `{"error":{"message":"gateway failed"}}`}
+    ]);
+    [stream<ChatMessageChunk, Error?>, Wso2ChatStreamIterator] [chunkStream, _] = newChunkStream(sseSource);
+    stream<string, Error?> textStream = toTextStream(chunkStream);
+    record {|string value;|}|Error? first = textStream.next();
+    if first !is record {|string value;|} {
+        test:assertFail("Expected the text before the error");
+    }
+    test:assertEquals(first.value, "Hello");
+    record {|string value;|}|Error? second = textStream.next();
+    if second !is LlmInvalidResponseError {
+        test:assertFail("Expected the model's error, not the incomplete-answer error");
+    }
+    test:assertEquals(second.message(), "gateway failed");
+}

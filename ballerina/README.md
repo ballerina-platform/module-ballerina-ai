@@ -135,7 +135,7 @@ Each chunk holds the fragment produced by that event. A field that the event doe
 - **`content`** – The answer text fragment.
 - **`reasoning`** – A reasoning/thinking fragment, where the provider supports it.
 - **`toolCalls`** – Incremental tool calls produced by the model.
-- **`finishReason`** – The reason the model stopped, set only on the final chunk. A reason that is not one of the other `ai:FinishReason` values is reported as `ai:OTHER`.
+- **`finishReason`** – The reason the model stopped, set only on the final chunk. A provider maps its own reasons onto the `ai:FinishReason` values, and reports a reason with no matching value as `ai:OTHER`.
 
 ```ballerina
 public function main(string subject) returns error? {
@@ -173,10 +173,13 @@ stream<ai:ChatMessageChunk, ai:Error?> chunkStream = check model->chatAsStream(u
 
 // Consume only the first chunk, then stop.
 record {|ai:ChatMessageChunk value;|}|ai:Error? first = chunkStream.next();
+check chunkStream.close();
+if first is ai:Error {
+    return first;
+}
 if first is record {|ai:ChatMessageChunk value;|} {
     io:println(first.value?.content);
 }
-check chunkStream.close();
 ```
 
 A stream that ends before the model signals completion fails with an `ai:LlmConnectionError`. Therefore, always `check` the terminal value of the stream rather than treating an early end as a complete response.
