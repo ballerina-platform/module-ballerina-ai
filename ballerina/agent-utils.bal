@@ -825,7 +825,10 @@ isolated function newResumeLoop(Agent agent, PendingApproval pendingApproval, ma
         isStateless = agent.stateless
     );
 
-    ChatMessage[] history = pendingApproval.history;
+    // The resume may ask for a different kind of answer than the paused run did (for example, a run bound to
+    // `int` resumed into a stream), so the system message is aligned with whether the structured-output tool is
+    // offered this time.
+    ChatMessage[] history = withStructuredOutputInstruction(pendingApproval.history, responseSchema !is ());
     int historyPrefixLength = pendingApproval.historyPrefixLength;
 
     SeededFeedback seeded = {
@@ -838,13 +841,46 @@ isolated function newResumeLoop(Agent agent, PendingApproval pendingApproval, ma
     // `Executor.getIterationsConsumed()`.
     int remainingBudget = int:max(0, maxIter - pendingApproval.iterationsUsed);
     // The structured-output schema is re-derived from the caller's `td` on resume (not persisted),
-    // so the resumed run exposes the same final-answer tool and binds its answer to that type. The
-    // system message that instructs the model to use it is already in the persisted `history`.
+    // so the resumed run exposes the same final-answer tool and binds its answer to that type.
     Executor executor = new (agent, sessionId, remainingBudget, seededFeedback = seeded,
         progress = {instruction: "", query: "", context, executionId, history, responseSchema});
     return new (agent, executor, history, historyPrefixLength, verbose, agentId, executionId,
         sessionId, pendingApproval.iterationsUsed, pendingApproval.iterations, pendingApproval.toolCalls,
         pendingApproval.startTime, "Agent execution paused again for human approval");
+}
+
+# Returns `history` with its system message telling the model to give its final answer through the
+# structured-output tool exactly when that tool is offered. `history` itself is left unchanged.
+#
+# + history - The persisted history of a paused run, starting with its system message
+# + structured - Whether the structured-output tool is offered
+# + return - `history`, or a copy of it with the instruction added to or removed from the system message
+isolated function withStructuredOutputInstruction(ChatMessage[] history, boolean structured) returns ChatMessage[] {
+    if history.length() == 0 {
+        return history;
+    }
+    ChatMessage first = history[0];
+    if first !is ChatSystemMessage {
+        return history;
+    }
+    string|Prompt content = first.content;
+    if content !is string {
+        return history;
+    }
+    string instruction = getStructuredOutputInstruction();
+    boolean hasInstruction = content.endsWith(instruction);
+    if hasInstruction == structured {
+        return history;
+    }
+    string base = hasInstruction ? content.substring(0, content.length() - instruction.length()) : content;
+    ChatSystemMessage systemMessage = {role: SYSTEM, content: structured ? base + instruction : base};
+    string? name = first.name;
+    if name is string {
+        systemMessage.name = name;
+    }
+    ChatMessage[] aligned = [...history];
+    aligned[0] = systemMessage;
+    return aligned;
 }
 
 # Drives the agent's step-by-step reasoning loop shared by a fresh run and a resume, to completion.
@@ -930,10 +966,13 @@ class AgentLoop {
         self.pauseLogMessage = pauseLogMessage;
     }
 
-    # The logical run's number for the reasoning-action cycle currently in progress.
+    # The logical run's number for the reasoning-action cycle currently in progress. Cycles are counted by the
+    # model calls started, so a batch resumed after a pause keeps the number of the cycle that proposed it,
+    # though it gets a trace row of its own.
     #
     # + return - The cycle number, counting from 1 across every pause and resume of the run
-    isolated function currentCycleNumber() returns int => self.iter + self.iterations.length() + 1;
+    isolated function currentCycleNumber() returns int =>
+        int:max(1, self.iter + self.executor.getIterationsConsumed());
 
     # Folds the result of one reasoning-action cycle into the loop state, persisting a
     # `PendingApproval` if the cycle paused for human approval.
@@ -1023,6 +1062,25 @@ class AgentLoop {
                 pendingRequests: pendingApproval.detail().requests,
                 decisions: self.pendingDecisions
             };
+            // The pending-approval guard runs when `Agent.run` is called, but a streamed run pauses only as its
+            // stream is read. Another run on the session may have paused in between, so check again rather than
+            // replace that run's pending approval with this one.
+            PendingApproval?|Error existing = self.agent.checkpointer.getCheckpoint(sessionId);
+            if existing is Error {
+                log:printError("Failed to check for another pending approval before pausing", existing,
+                    executionId = executionId, sessionId = sessionId);
+                self.fatalError = error Error(
+                        "Failed to check for another pending approval; the run cannot be paused for human approval.",
+                        existing);
+                return true;
+            }
+            // A corrupted checkpoint cannot be resumed, so, as at the start of a run, it does not block this pause.
+            if existing is PendingApproval && existing.executionId != executionId
+                    && isPendingApprovalHistoryValid(existing) {
+                self.fatalError = error Error(string `Another run on session '${sessionId}' is already awaiting ` +
+                        string `human approval; resume it before pausing a new run on the same session.`);
+                return true;
+            }
             Error? putErr = self.agent.checkpointer.putCheckpoint(pendingApprovalRecord);
             if putErr is Error {
                 // The pause was not persisted, so there is nothing to claim or resume. Reporting

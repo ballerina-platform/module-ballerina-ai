@@ -1488,15 +1488,17 @@ returns the response as it is generated, instead of waiting for the whole run to
 
 | Expected type | Items |
 |---|---|
-| `stream<string, ai:Error?>` | The answer text, fragment by fragment. Tool calls run silently. The text a reasoning-action cycle writes before its tool calls is separated from the next cycle's text by a blank line. |
+| `stream<string, ai:Error?>` | The answer text, fragment by fragment. Tool calls run silently. The text written before tool calls is separated from the text that follows them by a blank line. |
 | `stream<ai:AgentEvent, ai:Error?>` | Every step of the run, as the events below. |
 
 `ai:AgentEvent` is one of the following records. Each carries a `kind` discriminator.
 
 - `ai:ContentDeltaEvent` and `ai:ReasoningDeltaEvent`: A fragment of the text, or of the reasoning, that the model is
-  generating, with the `iteration` (reasoning-action cycle) it belongs to.
+  generating, with the `iteration` (reasoning-action cycle) it belongs to. Cycles are numbered by model call
+  across the whole logical run, so a tool call resumed after a pause keeps the number of the cycle that proposed
+  it.
 - `ai:ToolCallEvent`: A tool call proposed by the model, emitted once its fragments are assembled, with the tool
-  `name`, the `arguments` and the optional `id`.
+  `name`, the `arguments` and the optional `id`. The call runs only after this event has been read.
 - `ai:ToolResultEvent`: The outcome of a tool call: its `output`, whether it failed (`isError`), and the same `name`
   and `id`. A call rejected by a human is reported as an error result.
 - `ai:ApprovalRequiredEvent`: Terminal event. The run paused for human approval (see
@@ -1511,11 +1513,24 @@ A run ends with exactly one terminal event. In the text stream, a pause for huma
   requested without `enableStreaming`.
 - Setting a stream type without `enableStreaming = true`, or `enableStreaming = true` with a type that is not one of
   the above, returns an `ai:Error` when `run` is called. The mismatch is not detected at compile time.
-- A streamed run makes progress only as the stream is consumed. Closing the stream before it ends abandons the run
-  and the turn is not written to memory.
+- A streamed run makes progress only as the stream is consumed. Closing the stream abandons the run, and the turn is
+  not written to memory, as long as the run has not concluded. A run concludes, and writes the turn, when the event
+  that leads to its end is produced. That can be a few events before the `ai:AgentCompletedEvent`: for example, when
+  a tool call fails authorization, the run concludes with that call's `ai:ToolResultEvent`. Closing the stream after
+  that point does not undo the write.
 - Always read the stream to its end or close it. A streamed `ai:Resume` claims its pending approval when `run`
-  returns, and gives it back only if the stream is closed before it is first read. A stream that is dropped without
-  being read or closed loses the pending approval and leaves the run's observability span open.
+  returns, and gives it back only if the stream is closed before it is first read. If giving it back fails, `close()`
+  returns the error and can be called again to retry. A stream that is dropped without being read to its end or
+  closed loses the pending approval and, once it has been read, leaves the run's observability span open.
+- The run's observability span opens on the first read, on the strand that reads the stream, and is that strand's
+  current span until the run ends, so the model and tool spans of the run are nested under it. Spans the caller
+  starts after `run` returns and before the first read are not.
+- A model response cut off by the token limit or stopped by the content filter ends the stream with an
+  `ai:LlmInvalidGenerationError` instead of being reported as the final answer.
+- A panic in the model provider or a tool while the stream is read ends the stream with an `ai:Error`.
+- Read one streamed run on a session at a time. The check for a pending approval on the session happens when `run`
+  is called, so two streams on one session can both be open. If both reach a pause, the one that pauses later ends
+  with an `ai:Error` instead of replacing the other run's pending approval.
 
 ```ballerina
 public function main() returns error? {

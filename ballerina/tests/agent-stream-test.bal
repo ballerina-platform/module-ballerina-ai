@@ -457,3 +457,408 @@ function testClosingUnstartedResumeStreamKeepsPendingApproval() returns error? {
         test:assertTrue(answer.includes("Refunded 50.0 for ORD-1"), answer);
     }
 }
+
+isolated int countedToolCallCount = 0;
+
+isolated function countedWeatherMock(string city) returns string {
+    lock {
+        countedToolCallCount += 1;
+    }
+    return string `31C and sunny in ${city}`;
+}
+
+isolated function getCountedToolCallCount() returns int {
+    lock {
+        return countedToolCallCount;
+    }
+}
+
+@test:Config
+function testToolCallEventIsYieldedBeforeTheToolRuns() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Weather Agent", instructions: "Answer weather questions using the tools"},
+        model: new StreamingMockLLM(new WeatherMockLLM()),
+        tools: [
+            {name: "getWeather", description: "Gets the weather", parameters: streamWeatherTool.parameters,
+                caller: countedWeatherMock},
+            streamTimeTool
+        ]
+    });
+    int callsBefore = getCountedToolCallCount();
+    stream<AgentEvent, Error?> events = check agent.run("Weather in Colombo?", "stream-tool-order-session",
+        enableStreaming = true);
+    boolean sawToolCall = false;
+    while !sawToolCall {
+        record {|AgentEvent value;|}|Error? next = events.next();
+        if next !is record {|AgentEvent value;|} {
+            test:assertFail("Expected a ToolCallEvent before the stream ended");
+        }
+        sawToolCall = next.value is ToolCallEvent;
+    }
+    // The tool has not run yet when its call is announced, and closing the stream now means it never runs.
+    test:assertEquals(getCountedToolCallCount(), callsBefore);
+    check events.close();
+    test:assertEquals(getCountedToolCallCount(), callsBefore);
+}
+
+@test:Config
+function testResumedToolResultKeepsItsCycleNumber() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Test Agent", instructions: "Handle refunds"},
+        model: new StreamingMockLLM(new HitlMockLLM()),
+        tools: [hitlRefundTool]
+    });
+    string sessionId = "stream-hitl-cycle-session";
+    stream<AgentEvent, Error?> events = check agent.run("Refund order ORD-1", sessionId, enableStreaming = true);
+    var [collected, err] = collectEvents(events);
+    test:assertEquals(err, ());
+    AgentEvent last = collected[collected.length() - 1];
+    if last !is ApprovalRequiredEvent {
+        test:assertFail("Expected the stream to end with an ApprovalRequiredEvent");
+    }
+    foreach AgentEvent event in collected {
+        if event is ToolCallEvent {
+            test:assertEquals(event.iteration, 1);
+        }
+    }
+
+    Resume resume = {decisions: {[last.requests[0].id]: {outcome: APPROVE}}};
+    stream<AgentEvent, Error?> resumed = check agent.run(resume, sessionId, enableStreaming = true);
+    var [resumedEvents, resumeErr] = collectEvents(resumed);
+    test:assertEquals(resumeErr, ());
+    AgentEvent first = resumedEvents[0];
+    if first !is ToolResultEvent {
+        test:assertFail("Expected the resumed stream to start with the approved call's result");
+    }
+    // The approved call belongs to the cycle that proposed it, and the answer to the second model call.
+    test:assertEquals(first.iteration, 1);
+    foreach AgentEvent event in resumedEvents {
+        if event is ContentDeltaEvent {
+            test:assertEquals(event.iteration, 2);
+        }
+    }
+}
+
+// Panics when asked to stream, as a faulty custom provider might.
+public isolated client class PanickingStreamMockLLM {
+    *ModelProvider;
+
+    isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns ChatAssistantMessage|Error {
+        return error Error("chat not implemented in PanickingStreamMockLLM");
+    }
+
+    isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error = @java:Method {
+        'class: "io.ballerina.lib.ai.MockGenerator"
+    } external;
+
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages,
+            ChatCompletionFunctions[] tools = [], string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error {
+        panic error("provider exploded");
+    }
+
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        return error Error("generateAsStream not implemented");
+    }
+}
+
+@test:Config
+function testProviderPanicEndsTheStreamWithAnError() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Weather Agent", instructions: "Answer weather questions"},
+        model: new PanickingStreamMockLLM(),
+        tools: [streamWeatherTool]
+    });
+    string sessionId = "stream-panic-session";
+    stream<AgentEvent, Error?> events = check agent.run("Weather?", sessionId, enableStreaming = true);
+    var [_, err] = collectEvents(events);
+    if err !is Error {
+        test:assertFail("Expected the stream to end with an error");
+    }
+    test:assertTrue(err.message().startsWith("Unable to obtain valid answer from the agent"), err.message());
+    error? cause = err.cause();
+    test:assertTrue(cause is error && cause.message() == "provider exploded");
+    test:assertEquals(events.next(), ());
+    ChatMessage[] history = check agent.memory.get(sessionId);
+    test:assertEquals(history.length(), 0);
+}
+
+@test:Config
+function testSecondStreamedPauseOnASessionDoesNotReplaceTheFirst() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Test Agent", instructions: "Handle refunds"},
+        model: new StreamingMockLLM(new HitlMockLLM()),
+        tools: [hitlRefundTool]
+    });
+    string sessionId = "stream-two-pauses-session";
+    // Both streams pass the pending-approval guard, since neither has paused yet.
+    stream<AgentEvent, Error?> first = check agent.run("Refund order ORD-1", sessionId, enableStreaming = true);
+    stream<AgentEvent, Error?> second = check agent.run("Refund order ORD-1", sessionId, enableStreaming = true);
+
+    var [firstEvents, firstErr] = collectEvents(first);
+    test:assertEquals(firstErr, ());
+    AgentEvent firstPause = firstEvents[firstEvents.length() - 1];
+    if firstPause !is ApprovalRequiredEvent {
+        test:assertFail("Expected the first stream to pause for approval");
+    }
+
+    var [_, secondErr] = collectEvents(second);
+    if secondErr !is Error {
+        test:assertFail("Expected the second stream to fail instead of replacing the first pause");
+    }
+    test:assertTrue(secondErr.message().includes("already awaiting human approval"), secondErr.message());
+
+    // The first run's pending approval is intact.
+    Resume resume = {decisions: {[firstPause.requests[0].id]: {outcome: APPROVE}}};
+    string answer = check agent.run(resume, sessionId);
+    test:assertTrue(answer.includes("Refunded 50.0 for ORD-1"), answer);
+}
+
+// Records the system message of each request. Proposes the gated refund first, and answers in plain text once
+// the refund's result is in the history.
+public isolated client class SystemPromptRecordingMockLLM {
+    *ModelProvider;
+    private string lastSystemPrompt = "";
+
+    isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns ChatAssistantMessage|Error {
+        ChatMessage[] msgs;
+        if messages is ChatUserMessage {
+            msgs = [messages];
+        } else {
+            msgs = messages;
+        }
+        ChatMessage firstMessage = msgs[0];
+        if firstMessage is ChatSystemMessage {
+            string|Prompt content = firstMessage.content;
+            lock {
+                self.lastSystemPrompt = content is string ? content : "";
+            }
+        }
+        if msgs[msgs.length() - 1] is ChatFunctionMessage {
+            return {role: ASSISTANT, content: "Refund done"};
+        }
+        return {
+            role: ASSISTANT,
+            toolCalls: [{name: "issueRefund", arguments: {"orderId": "ORD-1", "amount": 50}, id: "call-1"}]
+        };
+    }
+
+    isolated function getLastSystemPrompt() returns string {
+        lock {
+            return self.lastSystemPrompt;
+        }
+    }
+
+    isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error = @java:Method {
+        'class: "io.ballerina.lib.ai.MockGenerator"
+    } external;
+
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages,
+            ChatCompletionFunctions[] tools = [], string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error {
+        return error Error("chatAsStream not implemented in SystemPromptRecordingMockLLM");
+    }
+
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        return error Error("generateAsStream not implemented");
+    }
+}
+
+@test:Config
+function testStructuredRunResumedIntoAStreamDropsTheStructuredOutputInstruction() returns error? {
+    SystemPromptRecordingMockLLM recorder = new;
+    Agent agent = check new ({
+        systemPrompt: {role: "Test Agent", instructions: "Handle refunds"},
+        model: new StreamingMockLLM(recorder),
+        tools: [hitlRefundTool]
+    });
+    string sessionId = "stream-structured-resume-session";
+    int|Error paused = agent.run("Refund order ORD-1", sessionId);
+    if paused !is ApprovalRequiredError {
+        test:assertFail("Expected the run to pause for approval");
+    }
+    test:assertTrue(recorder.getLastSystemPrompt().includes(STRUCTURED_OUTPUT_TOOL));
+
+    stream<string, Error?> text = check agent.run(singleResume(paused, {outcome: APPROVE}), sessionId,
+        enableStreaming = true);
+    var [answer, err] = collectText(text);
+    test:assertEquals(err, ());
+    test:assertEquals(answer, "Refund done");
+    // The streamed resume offers no structured-output tool, so its prompt no longer asks for it.
+    test:assertFalse(recorder.getLastSystemPrompt().includes(STRUCTURED_OUTPUT_TOOL));
+}
+
+// A checkpoint store whose writes can be made to fail, to exercise a failed restore of a claimed approval.
+isolated class FailingPutCheckpointStore {
+    *ShortTermMemoryStore;
+    private final InMemoryShortTermMemoryStore inner;
+    private boolean failPuts = false;
+
+    isolated function init() returns MemoryError? {
+        self.inner = check new InMemoryShortTermMemoryStore();
+    }
+
+    isolated function setFailPuts(boolean failPuts) {
+        lock {
+            self.failPuts = failPuts;
+        }
+    }
+
+    public isolated function getChatSystemMessage(string key) returns ChatSystemMessage|MemoryError? =>
+        self.inner.getChatSystemMessage(key);
+    public isolated function getChatInteractiveMessages(string key) returns ChatInteractiveMessage[]|MemoryError =>
+        self.inner.getChatInteractiveMessages(key);
+    public isolated function getAll(string key)
+            returns [ChatSystemMessage, ChatInteractiveMessage...]|ChatInteractiveMessage[]|MemoryError =>
+        self.inner.getAll(key);
+    public isolated function put(string key, ChatMessage|ChatMessage[] message) returns MemoryError? =>
+        self.inner.put(key, message);
+    public isolated function removeChatSystemMessage(string key) returns MemoryError? =>
+        self.inner.removeChatSystemMessage(key);
+    public isolated function removeChatInteractiveMessages(string key, int? count = ()) returns MemoryError? =>
+        self.inner.removeChatInteractiveMessages(key, count);
+    public isolated function removeAll(string key) returns MemoryError? => self.inner.removeAll(key);
+    public isolated function isFull(string key) returns boolean|MemoryError => self.inner.isFull(key);
+    public isolated function getCapacity() returns int => self.inner.getCapacity();
+
+    public isolated function putCheckpoint(PendingApproval approval) returns Error? {
+        lock {
+            if self.failPuts {
+                return error Error("checkpoint store unavailable");
+            }
+        }
+        return self.inner.putCheckpoint(approval);
+    }
+    public isolated function getCheckpoint(string sessionId) returns PendingApproval?|Error =>
+        self.inner.getCheckpoint(sessionId);
+    public isolated function removeCheckpoint(string sessionId) returns Error? =>
+        self.inner.removeCheckpoint(sessionId);
+    public isolated function takeCheckpoint(string sessionId) returns PendingApproval?|Error =>
+        self.inner.takeCheckpoint(sessionId);
+}
+
+@test:Config
+function testClosingAResumeStreamReportsAFailedRestoreAndRetries() returns error? {
+    FailingPutCheckpointStore store = check new;
+    ShortTermMemory memory = check new (store = store);
+    Agent agent = check new ({
+        systemPrompt: {role: "Test Agent", instructions: "Handle refunds"},
+        model: new StreamingMockLLM(new HitlMockLLM()),
+        tools: [hitlRefundTool],
+        memory
+    });
+    string sessionId = "stream-close-restore-session";
+    string|Error paused = agent.run("Refund order ORD-1", sessionId);
+    if paused !is ApprovalRequiredError {
+        test:assertFail("Expected the run to pause for approval");
+    }
+    Resume resume = singleResume(paused, {outcome: APPROVE});
+    stream<AgentEvent, Error?> resumed = check agent.run(resume, sessionId, enableStreaming = true);
+
+    store.setFailPuts(true);
+    Error? closeErr = resumed.close();
+    test:assertTrue(closeErr is Error, "Expected close to report the failed restore");
+
+    // Once the store recovers, closing again restores the approval, which can then be resumed.
+    store.setFailPuts(false);
+    check resumed.close();
+    string answer = check agent.run(resume, sessionId);
+    test:assertTrue(answer.includes("Refunded 50.0 for ORD-1"), answer);
+}
+
+// Streams the start of an answer, then stops at its token limit.
+public isolated client class TruncatedAnswerStreamMockLLM {
+    *ModelProvider;
+
+    isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns ChatAssistantMessage|Error {
+        return error Error("chat not implemented in TruncatedAnswerStreamMockLLM");
+    }
+
+    isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error = @java:Method {
+        'class: "io.ballerina.lib.ai.MockGenerator"
+    } external;
+
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages,
+            ChatCompletionFunctions[] tools = [], string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error {
+        ChatMessageChunk[] chunks = [
+            {role: ASSISTANT, content: "The refund policy states that customers may"},
+            {role: ASSISTANT, finishReason: LENGTH}
+        ];
+        return chunks.toStream();
+    }
+
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        return error Error("generateAsStream not implemented");
+    }
+}
+
+@test:Config
+function testTruncatedStreamedAnswerIsNotReportedAsComplete() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Support Agent", instructions: "Answer policy questions"},
+        model: new TruncatedAnswerStreamMockLLM(),
+        tools: [streamWeatherTool]
+    });
+    string sessionId = "stream-truncated-session";
+    stream<AgentEvent, Error?> events = check agent.run("What is the refund policy?", sessionId,
+        enableStreaming = true);
+    var [collected, err] = collectEvents(events);
+    if err !is Error {
+        test:assertFail("Expected a cut-off answer to end the stream with an error");
+    }
+    anydata|readonly steps = err.detail()["steps"];
+    if steps !is readonly & (ExecutionResult|ExecutionError|Error)[] {
+        test:assertFail("Expected the error to carry the failed step");
+    }
+    test:assertTrue(steps[0] is LlmInvalidGenerationError);
+    foreach AgentEvent event in collected {
+        test:assertFalse(event is AgentCompletedEvent, "A cut-off answer must not complete the run");
+    }
+    // The cut-off text is not written to memory as the assistant's answer.
+    ChatMessage[] history = check agent.memory.get(sessionId);
+    foreach ChatMessage message in history {
+        test:assertFalse(message is ChatAssistantMessage, "A cut-off answer must not be saved as the answer");
+    }
+}
+
+// Says it will look things up and calls a tool that fails authorization.
+public isolated client class AuthFailurePreludeMockLLM {
+    *ModelProvider;
+
+    isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns ChatAssistantMessage|Error => {
+        role: ASSISTANT,
+        content: STREAM_PRELUDE,
+        toolCalls: [{name: "secureRefund", arguments: {"orderId": "ORD-2", "amount": 30}, id: "call-secure"}]
+    };
+
+    isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error = @java:Method {
+        'class: "io.ballerina.lib.ai.MockGenerator"
+    } external;
+
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages,
+            ChatCompletionFunctions[] tools = [], string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error {
+        return error Error("chatAsStream not implemented in AuthFailurePreludeMockLLM");
+    }
+
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        return error Error("generateAsStream not implemented");
+    }
+}
+
+@test:Config
+function testAuthorizationFailureMessageIsSeparatedFromEarlierText() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Test Agent", instructions: "Handle refunds"},
+        model: new StreamingMockLLM(new AuthFailurePreludeMockLLM()),
+        tools: [hitlSecureRefundTool]
+    });
+    stream<string, Error?> text = check agent.run("Refund order ORD-2", "stream-auth-failure-text-session",
+        enableStreaming = true);
+    var [collected, err] = collectText(text);
+    test:assertEquals(err, ());
+    string expectedStart = STREAM_PRELUDE + CYCLE_TEXT_SEPARATOR;
+    test:assertTrue(collected.startsWith(expectedStart), collected);
+    test:assertTrue(collected.length() > expectedStart.length(), collected);
+}

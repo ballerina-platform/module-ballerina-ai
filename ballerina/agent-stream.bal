@@ -99,8 +99,11 @@ public type AgentCompletedEvent record {|
 type PreparedExecution record {|
     # The loop to drive
     AgentLoop agentLoop;
-    # Observability span for this call, closed with the outcome
-    observe:InvokeAgentSpan span;
+    # Opens the observability span for this call
+    SpanOpener openSpan;
+    # Observability span for this call, closed with the outcome. A streamed run opens it when its stream is first
+    # read rather than when `run` returns it (see `AgentEventIterator`); `()` until then.
+    observe:InvokeAgentSpan? span = ();
     # Identifier of the logical execution
     string executionId;
     # The ID associated with the agent memory
@@ -130,12 +133,16 @@ class AgentEventIterator {
     private AgentEvent[] pendingEvents = [];
     private stream<ChatMessageChunk, Error?>? chunks = ();
     private ChatMessageChunkAccumulator accumulator = new;
+    # Tool calls whose `ToolCallEvent`s are queued; executed on the next pull, once those events have been yielded
+    private FunctionCall[]? pendingToolCalls = ();
     # Set once the consumer first pulls from the stream, i.e. once the run may have had side effects
     private boolean started = false;
     # Set when the final answer was streamed as content deltas, rather than produced otherwise
     private boolean answerStreamed = false;
     private boolean done = false;
     private Error? terminalError = ();
+    # A claimed pending approval that `close` has yet to restore; kept until a restore succeeds, so `close` can retry
+    private PendingApproval? approvalToRestore = ();
 
     isolated function init(Agent agent, PreparedExecution execution) {
         self.agent = agent;
@@ -152,39 +159,99 @@ class AgentEventIterator {
                 self.terminalError = ();
                 return err;
             }
-            self.started = true;
-            stream<ChatMessageChunk, Error?>? chunks = self.chunks;
-            if chunks is () {
-                self.advance();
-            } else {
-                self.consumeChunk(chunks);
+            if !self.started {
+                // The span is opened on the strand that reads the stream, rather than on the caller's strand
+                // when `run` returns the stream: there it would remain the current span after `run` returned,
+                // and the caller's later spans would be nested under it. Opened here, it is the parent of the
+                // model and tool spans of the run, and closing it restores this strand's own current span.
+                _ = openedSpan(self.execution);
+                self.started = true;
+            }
+            // A custom model provider or tool may panic. The eager path turns a panic into an error at the
+            // `Agent.run` boundary, but a streamed run executes after that call has returned, so trap it here.
+            error? panicked = trap self.step();
+            if panicked is error {
+                self.failWith(panicked);
             }
         }
     }
 
-    # Abandons the run if it has not completed: closes the model's stream and the span without
-    # writing the turn to memory. A resume that has not started yet restores its claimed pending
-    # approval, so it can still be resumed.
-    #
-    # + return - An error if closing the model's stream fails
-    public isolated function close() returns Error? {
-        if self.done {
+    # Runs the next unit of work: the queued tool calls, the next chunk of the model's response, or the next step.
+    private isolated function step() {
+        FunctionCall[]? toolCalls = self.pendingToolCalls;
+        if toolCalls is FunctionCall[] {
+            self.pendingToolCalls = ();
+            self.handleIterationResult(self.execution.agentLoop.executor.act(toolCalls));
             return;
         }
+        stream<ChatMessageChunk, Error?>? chunks = self.chunks;
+        if chunks is () {
+            self.advance();
+        } else {
+            self.consumeChunk(chunks);
+        }
+    }
+
+    # Ends the stream with an error after a panic, closing the model's stream and the span without writing the
+    # turn to memory.
+    #
+    # + panicked - The error the panic carried
+    private isolated function failWith(error panicked) {
         self.done = true;
         self.pendingEvents = [];
+        self.pendingToolCalls = ();
         stream<ChatMessageChunk, Error?>? chunks = self.chunks;
         self.chunks = ();
-        Error? closeErr = chunks is () ? () : chunks.close();
-        PendingApproval? claimedApproval = self.execution.claimedApproval;
-        if claimedApproval is PendingApproval && !self.started {
-            self.agent.restoreClaimedApproval(claimedApproval, self.execution.sessionId);
+        if chunks !is () {
+            error? closeErr = trap chunks.close();
+            if closeErr is error {
+                log:printDebug("Failed to close the model's stream after a panic", closeErr,
+                        executionId = self.execution.executionId);
+            }
         }
-        log:printDebug("Agent event stream closed before the run completed",
+        Error err = error Error("Unable to obtain valid answer from the agent", panicked);
+        log:printError(self.execution.failedLogMessage, err,
                 executionId = self.execution.executionId,
                 sessionId = self.execution.sessionId
         );
-        self.execution.span.close();
+        openedSpan(self.execution).close(err);
+        self.terminalError = err;
+    }
+
+    # Abandons the run if it has not completed: closes the model's stream and the span without
+    # writing the turn to memory. A resume that has not started yet restores its claimed pending
+    # approval, so it can still be resumed. If that restore fails, its error is returned and a
+    # later `close` retries it.
+    #
+    # + return - An error if restoring the claimed pending approval or closing the model's stream fails
+    public isolated function close() returns Error? {
+        Error? closeErr = ();
+        if !self.done {
+            self.done = true;
+            self.pendingEvents = [];
+            self.pendingToolCalls = ();
+            stream<ChatMessageChunk, Error?>? chunks = self.chunks;
+            self.chunks = ();
+            closeErr = chunks is () ? () : chunks.close();
+            PendingApproval? claimedApproval = self.execution.claimedApproval;
+            if claimedApproval is PendingApproval && !self.started {
+                self.approvalToRestore = claimedApproval;
+            }
+            log:printDebug("Agent event stream closed before the run completed",
+                    executionId = self.execution.executionId,
+                    sessionId = self.execution.sessionId
+            );
+            // A stream closed before it was read still records the call, as a span opened and closed here.
+            openedSpan(self.execution).close();
+        }
+        PendingApproval? approvalToRestore = self.approvalToRestore;
+        if approvalToRestore is PendingApproval {
+            Error? restoreErr = self.agent.restoreClaimedApproval(approvalToRestore, self.execution.sessionId);
+            if restoreErr is Error {
+                return restoreErr;
+            }
+            self.approvalToRestore = ();
+        }
         return closeErr;
     }
 
@@ -259,18 +326,21 @@ class AgentEventIterator {
         }
         if llmResponse is string {
             self.answerStreamed = true;
-        } else {
-            int iteration = self.execution.agentLoop.currentCycleNumber();
-            foreach FunctionCall call in llmResponse {
-                ToolCallEvent event = {name: call.name, arguments: call.arguments ?: {}, iteration};
-                string? id = call.id;
-                if id is string {
-                    event.id = id;
-                }
-                self.pendingEvents.push(event);
-            }
+            self.handleIterationResult(executor.act(llmResponse));
+            return;
         }
-        self.handleIterationResult(executor.act(llmResponse));
+        int iteration = self.execution.agentLoop.currentCycleNumber();
+        foreach FunctionCall call in llmResponse {
+            ToolCallEvent event = {name: call.name, arguments: call.arguments ?: {}, iteration};
+            string? id = call.id;
+            if id is string {
+                event.id = id;
+            }
+            self.pendingEvents.push(event);
+        }
+        // The tool calls are announced first and executed on the next pull, so the consumer sees each
+        // `ToolCallEvent` before a slow tool runs, and can close the stream before any tool runs at all.
+        self.pendingToolCalls = llmResponse;
     }
 
     # Emits the tool results of a completed cycle and folds the cycle into the loop state.
@@ -302,7 +372,7 @@ class AgentEventIterator {
             if !self.answerStreamed && outcome.length() > 0 {
                 // The answer was not produced by the model's stream (e.g. an authorization failure
                 // message), so emit it as content too - text-only consumers see only content deltas.
-                ContentDeltaEvent event = {content: outcome, iteration: agentLoop.currentCycleNumber() - 1};
+                ContentDeltaEvent event = {content: outcome, iteration: agentLoop.currentCycleNumber()};
                 self.pendingEvents.push(event);
             }
             AgentCompletedEvent event = {answer: outcome};
@@ -313,16 +383,66 @@ class AgentEventIterator {
     }
 }
 
+# Opens the `InvokeAgentSpan` of one call of `Agent.run`.
+type SpanOpener isolated function () returns observe:InvokeAgentSpan;
+
+# Returns a `SpanOpener` for an `InvokeAgentSpan` with the given details.
+#
+# + agentName - The agent's role, which names the span
+# + agentId - The agent's unique ID
+# + sessionId - The ID associated with the agent memory
+# + input - The call's input: the query, or the decisions of a resume
+# + systemInstruction - The system prompt of a fresh run
+# + resolvedDecisions - For a resume, the decisions it applies, recorded on a `ResolveHumanApprovalSpan`
+#   opened and closed as a child of the span
+# + return - A function that opens the span
+isolated function invokeAgentSpanOpener(string agentName, string agentId, string sessionId, string input,
+        string? systemInstruction = (), json & readonly resolvedDecisions = ()) returns SpanOpener {
+    return isolated function() returns observe:InvokeAgentSpan {
+        observe:InvokeAgentSpan span = observe:createInvokeAgentSpan(agentName);
+        span.addId(agentId);
+        span.addSessionId(sessionId);
+        span.addInput(input);
+        string? instruction = systemInstruction;
+        if instruction is string {
+            span.addSystemInstruction(instruction);
+        }
+        if resolvedDecisions !is () {
+            observe:ResolveHumanApprovalSpan resolveSpan = observe:createResolveHumanApprovalSpan(sessionId);
+            resolveSpan.addDecisions(resolvedDecisions);
+            resolveSpan.close();
+        }
+        return span;
+    };
+}
+
+# Returns the observability span of a prepared execution, opening it first if it is not open yet.
+#
+# + execution - The prepared execution
+# + return - The execution's span
+isolated function openedSpan(PreparedExecution execution) returns observe:InvokeAgentSpan {
+    observe:InvokeAgentSpan? span = execution.span;
+    if span is observe:InvokeAgentSpan {
+        return span;
+    }
+    SpanOpener openSpan = execution.openSpan;
+    observe:InvokeAgentSpan opened = openSpan();
+    execution.span = opened;
+    return opened;
+}
+
 # Separates the text of one reasoning-action cycle from the text of the previous one in a text stream.
 const string CYCLE_TEXT_SEPARATOR = "\n\n";
 
 # Projects an agent event stream onto the answer text (`stream<string, Error?>`), yielding each
-# content fragment. The text a cycle writes before its tool calls is separated from the next cycle's text by a
+# content fragment. Text written before tool calls is separated from the text that follows them by a
 # blank line. A pause for human approval ends the stream with an `ApprovalRequiredError`.
 class AgentTextIterator {
     private final stream<AgentEvent, Error?> events;
     # The cycle of the last content fragment yielded; `0` until one has been
     private int lastCycle = 0;
+    # Set when a tool call or tool result came after the last content fragment yielded
+    private boolean toolEventSinceText = false;
 
     isolated function init(stream<AgentEvent, Error?> events) {
         self.events = events;
@@ -336,10 +456,16 @@ class AgentTextIterator {
             }
             AgentEvent event = next.value;
             if event is ContentDeltaEvent {
-                string text = self.lastCycle != 0 && event.iteration != self.lastCycle
-                    ? CYCLE_TEXT_SEPARATOR + event.content : event.content;
+                // Tool events between two fragments mean they belong to different steps, even in the same cycle
+                // (for example, a message the run concludes with after a tool call fails authorization).
+                boolean newStep = event.iteration != self.lastCycle || self.toolEventSinceText;
+                string text = self.lastCycle != 0 && newStep ? CYCLE_TEXT_SEPARATOR + event.content : event.content;
                 self.lastCycle = event.iteration;
+                self.toolEventSinceText = false;
                 return {value: text};
+            }
+            if event is ToolCallEvent || event is ToolResultEvent {
+                self.toolEventSinceText = true;
             }
             if event is ApprovalRequiredEvent {
                 return error ApprovalRequiredError(event.message, requests = event.requests);
@@ -411,6 +537,9 @@ class ChatMessageChunkAccumulator {
             return error LlmInvalidGenerationError(
                 "The model's response was truncated before its tool calls were complete.");
         }
+        // An answer cut off by the token limit or stopped by the content filter is not a final answer, as with
+        // `generateAsStream`: it is not reported as complete or written to memory.
+        check incompleteAnswerError(self.finishReason);
         FunctionCall[] calls = [];
         foreach ToolCallFragments fragment in fragments {
             string? name = fragment.name;
