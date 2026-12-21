@@ -74,6 +74,8 @@ import static io.ballerina.stdlib.ai.plugin.ToolAnnotationConfig.PARAMETERS_FIEL
 class AiSourceModifier implements ModifierTask<SourceModifierContext> {
 
     private static final String EMPTY_STRING = "";
+    private static final int LINE_SEPARATOR = 0x2028;
+    private static final int PARAGRAPH_SEPARATOR = 0x2029;
     private static final String DISPLAY_ANNOTATION_NAME = "display";
     private static final String DISPLAY_LABEL_FIELD_NAME = "label";
     private static final String AGENT_METADATA_FIELD_NAME = "agentMetadata";
@@ -507,9 +509,30 @@ class AiSourceModifier implements ModifierTask<SourceModifierContext> {
         return builder.append(CLOSE_BRACE_TOKEN.stringValue()).toString();
     }
 
+    /**
+     * Returns a string literal whose value is {@code value}. Line breaks and other control characters are escaped,
+     * not replaced, so the value is kept and the generated annotation stays on one line.
+     */
     private String toStringLiteral(String value) {
-        String escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replaceAll("\\R", " ");
-        return "\"" + escaped + "\"";
+        StringBuilder literal = new StringBuilder("\"");
+        value.codePoints().forEach(codePoint -> {
+            switch (codePoint) {
+                case '\\' -> literal.append("\\\\");
+                case '"' -> literal.append("\\\"");
+                case '\n' -> literal.append("\\n");
+                case '\r' -> literal.append("\\r");
+                case '\t' -> literal.append("\\t");
+                default -> {
+                    if (Character.isISOControl(codePoint) || codePoint == LINE_SEPARATOR
+                            || codePoint == PARAGRAPH_SEPARATOR) {
+                        literal.append("\\u{").append(Integer.toHexString(codePoint)).append('}');
+                    } else {
+                        literal.appendCodePoint(codePoint);
+                    }
+                }
+            }
+        });
+        return literal.append('"').toString();
     }
 
     private ModuleMemberDeclarationNode modifyVariableDeclaration(

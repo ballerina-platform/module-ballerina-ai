@@ -16,6 +16,8 @@
 
 import ballerina/ai;
 
+const string TWO_LINE_NAME = "first\nsecond";
+
 // String literals with escapes: the metadata must hold the values the program sees, not the escaped source text.
 public isolated class EscapedSkillsAgent {
     *ai:FixedTypedAgent;
@@ -29,7 +31,8 @@ public isolated class EscapedSkillsAgent {
             skills = [
                 {path: "C:\\skills"},
                 {resourcePath: "support/\u{61}gent/skills"},
-                {name: "say \"hi\"", description: "Greets.", instructions: "Say hi."}
+                {name: "say \"hi\"", description: "Greets.", instructions: "Say hi."},
+                {name: TWO_LINE_NAME, description: "Two lines.", instructions: "Read both lines."}
             ]
         );
     }

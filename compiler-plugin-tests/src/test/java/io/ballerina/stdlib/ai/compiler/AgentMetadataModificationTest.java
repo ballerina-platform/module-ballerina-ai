@@ -190,11 +190,13 @@ public class AgentMetadataModificationTest {
     public void testAgentMetadataAnnotationDecodesStringLiterals() {
         String modifiedSource = getModifiedSourceForProject("09_escaped_skill_values");
         // The Windows path, the quoted name and the code point escape in the resource path are each decoded, then
-        // escaped once, so the generated literal has the value the program loads.
+        // escaped once, so the generated literal has the value the program loads. A constant's line break is escaped,
+        // not replaced with a space.
         Assert.assertTrue(agentMetadataAnnotation(modifiedSource).contains("skills: ["
                         + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"C:\\\\skills\"}, "
                         + "{kind: ai:PACKAGED_SKILL_SOURCE, path: \"support/agent/skills\"}, "
-                        + "{kind: ai:INLINE_SKILL, name: \"say \\\"hi\\\"\"}]"),
+                        + "{kind: ai:INLINE_SKILL, name: \"say \\\"hi\\\"\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"first\\nsecond\"}]"),
                 "Expected the decoded skill values in agentMetadata: " + agentMetadataAnnotation(modifiedSource));
     }
 
