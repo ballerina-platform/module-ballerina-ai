@@ -509,10 +509,37 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                                                    String fieldName) {
         return getMappingFieldValue(mappingConstructor, fieldName)
                 .filter(value -> value.kind() == SyntaxKind.STRING_LITERAL)
-                .map(value -> {
-                    String literal = ((BasicLiteralNode) value).literalToken().text();
-                    return literal.substring(1, literal.length() - 1);
-                });
+                .map(value -> stringLiteralValue(((BasicLiteralNode) value).literalToken().text()));
+    }
+
+    /**
+     * Returns the value of a string literal, given its source text with the quotes. Its escape sequences (tab,
+     * newline, carriage return, backslash, double quote and Unicode code point) are decoded, so the value is the one
+     * the program sees. The compiler has already checked the literal, so the escapes are well formed.
+     */
+    static String stringLiteralValue(String literalText) {
+        String body = literalText.substring(1, literalText.length() - 1);
+        StringBuilder value = new StringBuilder(body.length());
+        for (int i = 0; i < body.length(); i++) {
+            char character = body.charAt(i);
+            if (character != '\\' || i + 1 == body.length()) {
+                value.append(character);
+                continue;
+            }
+            char escaped = body.charAt(++i);
+            switch (escaped) {
+                case 't' -> value.append('\t');
+                case 'n' -> value.append('\n');
+                case 'r' -> value.append('\r');
+                case 'u' -> {
+                    int close = body.indexOf('}', i);
+                    value.appendCodePoint(Integer.parseInt(body.substring(i + 2, close), 16));
+                    i = close;
+                }
+                default -> value.append(escaped);
+            }
+        }
+        return value.toString();
     }
 
     private Optional<ExpressionNode> getMappingFieldValue(MappingConstructorExpressionNode mappingConstructor,
@@ -561,8 +588,7 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
      */
     private String getStaticStringValue(SemanticModel semanticModel, ExpressionNode expression) {
         if (expression instanceof BasicLiteralNode literal && literal.kind() == SyntaxKind.STRING_LITERAL) {
-            String text = literal.literalToken().text();
-            return text.substring(1, text.length() - 1);
+            return stringLiteralValue(literal.literalToken().text());
         }
         if (expression instanceof TemplateExpressionNode template
                 && template.kind() == SyntaxKind.STRING_TEMPLATE_EXPRESSION) {
