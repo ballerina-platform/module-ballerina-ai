@@ -26,6 +26,15 @@ isolated client class ProviderImpl {
         return {role: ai:ASSISTANT};
     }
 
+    isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages, ai:ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        return error ai:Error("chatAsStream not implemented");
+    }
+
+    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        return error ai:Error("generateAsStream not implemented");
+    }
+
     isolated remote function generate(ai:Prompt prompt, typedesc<anydata> td = <>) returns td|ai:Error = @java:Method {
         'class: "io.ballerina.lib.ai.MockGenerator"
     } external;

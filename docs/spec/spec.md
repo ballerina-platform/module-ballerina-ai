@@ -28,6 +28,7 @@ The conforming implementation of the specification is released and included in t
         * 2.4.2. [Structured output](#242-structured-output)
         * 2.4.3. [Generator configuration](#243-generator-configuration)
     * 2.5. [Default WSO2 model provider](#25-default-wso2-model-provider)
+    * 2.6. [Streaming](#26-streaming)
 3. [Embedding providers](#3-embedding-providers)
     * 3.1. [EmbeddingProvider](#31-embeddingprovider)
     * 3.2. [Default WSO2 embedding provider](#32-default-wso2-embedding-provider)
@@ -120,16 +121,21 @@ in by providing an implementation. Provider-specific implementations are distrib
 such as `ballerinax/ai.openai` and `ballerinax/ai.anthropic`. The library itself ships one implementation, the
 `ai:Wso2ModelProvider` (see [Section 2.5](#25-default-wso2-model-provider)).
 
-A model provider is a distinct isolated client object that exposes two remote methods:
+A model provider is a distinct isolated client object that exposes four remote methods:
 
 * `chat`: a multi-turn conversational call that supports function calling (tools).
+* `chatAsStream`: the streaming form of `chat`, which returns the response as a stream of chunks (see [Section 2.6](#26-streaming)).
 * `generate`: a single-turn call that maps the LLM response to a Ballerina type (structured output).
+* `generateAsStream`: a single-turn call that streams the answer as text fragments (see [Section 2.6](#26-streaming)).
 
 ```ballerina
 public type ModelProvider distinct isolated client object {
     isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [], string? stop = ())
         returns ChatAssistantMessage|Error;
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error;
     isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error;
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error;
 };
 ```
 
@@ -150,9 +156,24 @@ public isolated client class MyModelProvider {
         return {role: ai:ASSISTANT, content: "..."};
     }
 
+    isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools = [], string? stop = ())
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        // Call the LLM's streaming API and map each event it sends to an `ai:ChatMessageChunk`.
+        ai:ChatMessageChunk[] chunks = [{role: ai:ASSISTANT, content: "...", finishReason: ai:STOP}];
+        return chunks.toStream();
+    }
+
     isolated remote function generate(ai:Prompt prompt, typedesc<anydata> td = <>) returns td|ai:Error = @java:Method {
         'class: "org.example.provider.Generator"
     } external;
+
+    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        // Call the LLM's streaming API with the prompt, map its events to chunks as `chatAsStream` does,
+        // and keep only the answer text.
+        ai:ChatMessageChunk[] chunks = [{role: ai:ASSISTANT, content: "...", finishReason: ai:STOP}];
+        return ai:toTextStream(chunks.toStream());
+    }
 }
 ```
 
@@ -426,6 +447,76 @@ public isolated function getDefaultModelProvider() returns Wso2ModelProvider|Err
 ```ballerina
 final ai:ModelProvider model = check ai:getDefaultModelProvider();
 ```
+
+### 2.6. Streaming
+
+`chatAsStream` and `generateAsStream` return the response as it is generated instead of waiting for the whole of it.
+Both return an `ai:Error` when the request fails before the stream opens.
+
+`chatAsStream` takes the same arguments as `chat` and returns a stream of `ChatMessageChunk` values, one per model event
+that carries something for the caller. Joining the chunks of a stream gives the same `ChatAssistantMessage` that `chat`
+returns.
+
+```ballerina
+public type ChatMessageChunk record {|
+    string id?;
+    ASSISTANT role;
+    string content?;
+    string reasoning?;
+    ToolCallChunk[] toolCalls?;
+    FinishReason finishReason?;
+|};
+
+public type ToolCallChunk record {|
+    int index;
+    string id?;
+    string name?;
+    string arguments?;
+|};
+
+public enum FinishReason {
+    STOP = "stop",
+    LENGTH = "length",
+    TOOL_CALLS = "tool_calls",
+    CONTENT_FILTER = "content_filter",
+    OTHER = "other"
+}
+```
+
+A field that a chunk doesn't carry is absent rather than `()`.
+
+* `id` identifies the response and is the same on every chunk of one response.
+* `content` and `reasoning` are fragments of the answer text and of the model's reasoning, where the provider supports
+  it.
+* `toolCalls` holds tool-call fragments. The fragments of one call share an `index`, which keeps parallel calls apart.
+  The call's `id` and `name` are sent on its first fragment, and its JSON `arguments` are split across fragments in
+  order.
+* `finishReason` is set on the final chunk. A provider maps its own reasons onto the `FinishReason` members, and maps a
+  reason with no matching member to `OTHER`, so the final chunk always reaches the caller.
+
+`generateAsStream` streams the answer to a prompt as text fragments. It produces text only: a structured type has no
+valid intermediate value, so structured output uses `generate`. When the model stops because of its token limit
+(`LENGTH`) or its content filter (`CONTENT_FILTER`), the stream MUST end with an `ai:LlmInvalidGenerationError` after
+the text received up to that point, so that an incomplete answer is never taken as complete.
+
+A provider can implement `generateAsStream` with `toTextStream`, which turns the chunk stream of a response into its
+text fragments and applies these rules:
+
+```ballerina
+public isolated function toTextStream(stream<ChatMessageChunk, Error?> chunks) returns stream<string, Error?>;
+```
+
+A provider MUST follow these rules for both streams:
+
+* A stream that ends before the model signals that the response is complete MUST end with an `ai:LlmConnectionError`,
+  so that a cut-off answer is never taken as complete.
+* An error the model reports during the stream MUST end the stream with an `ai:Error` that carries the model's message.
+* A stream holds its connection to the model, and its observability span, until it is read to the end or closed. A
+  caller that stops reading early MUST call `close()` on the stream.
+* A provider MUST NOT change the current span of the caller's strand, either when the method returns or when the stream
+  ends, or the caller's later spans are nested under the stream's span or its call. Starting the span and opening the
+  stream on a separate strand (a `start`ed function), and closing the span on a separate strand as well, keeps the
+  caller's strand unchanged.
 
 ## 3. Embedding providers
 

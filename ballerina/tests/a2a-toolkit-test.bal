@@ -312,6 +312,15 @@ isolated client class A2aRelayMockLLM {
         };
     }
 
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error {
+        return error Error("chatAsStream not implemented in A2aRelayMockLLM");
+    }
+
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        return error Error("generateAsStream not implemented");
+    }
+
     isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error = @java:Method {
         'class: "io.ballerina.lib.ai.MockGenerator"
     } external;
