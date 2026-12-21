@@ -320,7 +320,7 @@ The following shows how a single request flows through the three levels. Each st
 
 Because skill loading uses ordinary tool calls:
 
-- Each activation or resource read counts as an iteration toward `maxIter`.
+- They count toward `maxIter` like any other tool call: one model response is one iteration, however many activations and resource reads it asks for.
 - The calls appear in the agent's `Trace` like any other tool call, so they can be inspected and asserted on in evaluations (for example, to check that the agent activated the expected skill).
 - They are reported through the existing observability spans.
 
