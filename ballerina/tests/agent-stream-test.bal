@@ -862,3 +862,58 @@ function testAuthorizationFailureMessageIsSeparatedFromEarlierText() returns err
     test:assertTrue(collected.startsWith(expectedStart), collected);
     test:assertTrue(collected.length() > expectedStart.length(), collected);
 }
+
+@test:Config
+function testRejectedCallIsReportedAsAnErrorResult() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Test Agent", instructions: "Handle refunds"},
+        model: new StreamingMockLLM(new HitlMockLLM()),
+        tools: [hitlRefundTool]
+    });
+    string sessionId = "stream-reject-result-session";
+    string|Error paused = agent.run("Refund order ORD-1", sessionId);
+    if paused !is ApprovalRequiredError {
+        test:assertFail("Expected the run to pause for approval");
+    }
+    stream<AgentEvent, Error?> resumed = check agent.run(singleResume(paused, {outcome: REJECT}), sessionId,
+        enableStreaming = true);
+    var [events, err] = collectEvents(resumed);
+    test:assertEquals(err, ());
+    AgentEvent first = events[0];
+    if first !is ToolResultEvent {
+        test:assertFail("Expected the resumed stream to start with the rejected call's result");
+    }
+    test:assertEquals(first.name, "issueRefund");
+    test:assertTrue(first.isError, "A rejected call must be reported as an error result");
+    test:assertTrue(first.output.includes("rejected"), first.output);
+}
+
+@test:Config
+function testClosingAnUnreadResumeKeepsAnotherRunsPendingApproval() returns error? {
+    Agent agent = check new ({
+        systemPrompt: {role: "Test Agent", instructions: "Handle refunds"},
+        model: new StreamingMockLLM(new HitlMockLLM()),
+        tools: [hitlRefundTool]
+    });
+    string sessionId = "stream-restore-conflict-session";
+    string|Error pausedA = agent.run("Refund order ORD-1", sessionId);
+    if pausedA !is ApprovalRequiredError {
+        test:assertFail("Expected run A to pause for approval");
+    }
+    // Resuming A claims its pending approval; its stream is left unread.
+    stream<AgentEvent, Error?> resumedA = check agent.run(singleResume(pausedA, {outcome: APPROVE}), sessionId,
+        enableStreaming = true);
+
+    // Run B finds no pending approval on the session, and pauses.
+    string|Error pausedB = agent.run("Refund order ORD-1", sessionId);
+    if pausedB !is ApprovalRequiredError {
+        test:assertFail("Expected run B to pause for approval");
+    }
+
+    // Closing A's stream does not replace B's pending approval, and reports that A's was not restored.
+    Error? closeErr = resumedA.close();
+    test:assertTrue(closeErr is Error, "Expected close to report that A's pending approval was not restored");
+
+    string answer = check agent.run(singleResume(pausedB, {outcome: APPROVE}), sessionId);
+    test:assertTrue(answer.includes("Refunded 50.0 for ORD-1"), answer);
+}

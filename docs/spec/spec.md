@@ -1520,8 +1520,10 @@ A run ends with exactly one terminal event. In the text stream, a pause for huma
   that point does not undo the write.
 - Always read the stream to its end or close it. A streamed `ai:Resume` claims its pending approval when `run`
   returns, and gives it back only if the stream is closed before it is first read. If giving it back fails, `close()`
-  returns the error and can be called again to retry. A stream that is dropped without being read to its end or
-  closed loses the pending approval and, once it has been read, leaves the run's observability span open.
+  returns the error and can be called again to retry. It is not given back, and `close()` returns an error, if
+  another run on the session has paused since; that run's pending approval is kept. A stream that is dropped
+  without being read to its end or closed loses the pending approval and, once it has been read, leaves the run's
+  observability span open.
 - The run's observability span opens on the first read, on the strand that reads the stream, and is that strand's
   current span until the run ends, so the model and tool spans of the run are nested under it. Spans the caller
   starts after `run` returns and before the first read are not.

@@ -822,6 +822,20 @@ public isolated distinct class Agent {
     # + sessionId - The ID associated with the agent memory
     # + return - An error if the pending approval could not be persisted again
     isolated function restoreClaimedApproval(PendingApproval pendingApproval, string sessionId) returns Error? {
+        // Another run on the session may have paused since this approval was claimed (for example, while a
+        // resumed stream was left unread); its pending approval is kept rather than replaced.
+        PendingApproval?|Error existing = self.checkpointer.getCheckpoint(sessionId);
+        if existing is Error {
+            log:printError("Failed to check the session's pending approval before restoring one", existing,
+                    sessionId = sessionId);
+            return error Error(string `Failed to restore the pending approval for session '${sessionId}'.`,
+                    existing);
+        }
+        if existing is PendingApproval && existing.executionId != pendingApproval.executionId
+                && isPendingApprovalHistoryValid(existing) {
+            return error Error(string `The pending approval for session '${sessionId}' was not restored: ` +
+                    string `another run on the session is now awaiting human approval.`);
+        }
         Error? restoreErr = self.checkpointer.putCheckpoint(pendingApproval);
         if restoreErr is Error {
             log:printError("Failed to restore the claimed pending approval", restoreErr, sessionId = sessionId);

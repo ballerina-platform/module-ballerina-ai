@@ -349,8 +349,10 @@ class AgentEventIterator {
     private isolated function handleIterationResult(IterationResult result) {
         if result is (ExecutionResult|ExecutionError)[] {
             int iteration = self.execution.agentLoop.currentCycleNumber();
-            foreach ExecutionResult|ExecutionError step in result {
-                self.pendingEvents.push(toToolResultEvent(step, iteration));
+            int[] rejectedPositions = self.execution.agentLoop.executor.takeRejectedPositions();
+            foreach int i in 0 ..< result.length() {
+                boolean rejected = rejectedPositions.indexOf(i) !is ();
+                self.pendingEvents.push(toToolResultEvent(result[i], iteration, rejected));
             }
         }
         if self.execution.agentLoop.processIteration(result) {
@@ -577,12 +579,14 @@ isolated function parseToolCallArguments(string toolName, string rawArguments)
         parsed is error ? parsed : ());
 }
 
-isolated function toToolResultEvent(ExecutionResult|ExecutionError step, int iteration) returns ToolResultEvent {
+isolated function toToolResultEvent(ExecutionResult|ExecutionError step, int iteration, boolean rejected = false)
+        returns ToolResultEvent {
     if step is ExecutionResult {
         ToolResultEvent event = {
             name: step.tool.name,
             output: getObservationString(step.observation),
-            isError: step.observation is error,
+            // A call a human rejected is reported as a failed call, though its observation is plain text.
+            isError: rejected || step.observation is error,
             iteration
         };
         string? id = step.tool.id;

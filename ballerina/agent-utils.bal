@@ -131,6 +131,8 @@ class Executor {
     private boolean maxIterationsExceeded = false;
     # Number of real `reason` calls this executor instance has made.
     private int iterationsConsumed = 0;
+    # Positions, in the last resolved batch, of the calls a human rejected
+    private int[] rejectedPositions = [];
 
     # Initialize the executor with the agent and the query.
     #
@@ -314,6 +316,7 @@ class Executor {
             returns (ExecutionResult|ExecutionError)[] {
         FunctionCall[] toExecute = [];
         int[] originalIndices = [];
+        int[] rejectedPositions = [];
         (ExecutionResult|ExecutionError)?[] resultsByIndex = [];
         foreach int _ in 0 ..< originalBatch.length() {
             resultsByIndex.push(());
@@ -327,6 +330,7 @@ class Executor {
                 LlmToolResponse tool = {name: call.name, arguments: call.arguments, id: call.id};
                 self.update({llmResponse: call.toJson(), observation});
                 resultsByIndex[i] = {tool, observation};
+                rejectedPositions.push(i);
             } else {
                 toExecute.push(call);
                 originalIndices.push(i);
@@ -339,7 +343,18 @@ class Executor {
                 resultsByIndex[originalIndices[k]] = executed[k];
             }
         }
+        self.rejectedPositions = rejectedPositions;
         return from ExecutionResult|ExecutionError? r in resultsByIndex select <ExecutionResult|ExecutionError>r;
+    }
+
+    # Returns the positions, in the batch just resolved, of the calls a human rejected, and forgets them. A
+    # rejected call's result carries the rejection as a plain observation, so this is how it is told apart.
+    #
+    # + return - The positions of the rejected calls; empty if the last step resolved no batch
+    isolated function takeRejectedPositions() returns int[] {
+        int[] positions = self.rejectedPositions;
+        self.rejectedPositions = [];
+        return positions;
     }
 
     # Update the agent with an execution step.
