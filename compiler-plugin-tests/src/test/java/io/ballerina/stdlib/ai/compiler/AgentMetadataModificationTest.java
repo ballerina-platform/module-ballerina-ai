@@ -201,6 +201,19 @@ public class AgentMetadataModificationTest {
     }
 
     @Test
+    public void testAgentMetadataAnnotationWithShorthandFields() {
+        String modifiedSource = getModifiedSourceForProject("10_shorthand_skill_fields");
+        // `{path}` is `{path: path}`: a shorthand field's value is the constant of the same name, so each entry and the
+        // system prompt are recorded, as they would be with the field written out.
+        Assert.assertTrue(agentMetadataAnnotation(modifiedSource).contains("skills: ["
+                        + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"./skills\"}, "
+                        + "{kind: ai:PACKAGED_SKILL_SOURCE, path: \"support/supportAgent/skills\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"faq\"}], "
+                        + "systemPrompt: {role: \"Support Agent\", instructions: \"Answer from the FAQ.\"}"),
+                "Expected the shorthand skill fields in agentMetadata: " + agentMetadataAnnotation(modifiedSource));
+    }
+
+    @Test
     public void testAgentMetadataAnnotationForEdgeCases() {
         String modifiedSource = getModifiedSourceForProject("07_edge_cases");
         // `tools = <variable>` is not a list literal, so no tools are read, but the model parameter is still

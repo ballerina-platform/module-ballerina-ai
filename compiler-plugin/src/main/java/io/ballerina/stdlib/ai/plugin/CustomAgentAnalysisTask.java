@@ -261,12 +261,12 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                                                      Node element) {
         Node skill = unwrapCheck(element);
         if (skill instanceof MappingConstructorExpressionNode mapping) {
-            Optional<ExpressionNode> resourcePath = getMappingFieldValue(mapping, SKILL_RESOURCE_PATH_FIELD);
+            Optional<Node> resourcePath = getMappingFieldValue(mapping, SKILL_RESOURCE_PATH_FIELD);
             if (resourcePath.isPresent()) {
                 return Optional.ofNullable(getStaticStringValue(semanticModel, resourcePath.get()))
                         .map(value -> new SkillMetadata(SkillKind.PACKAGED_SKILL_SOURCE, value, null));
             }
-            Optional<ExpressionNode> path = getMappingFieldValue(mapping, SKILL_PATH_FIELD);
+            Optional<Node> path = getMappingFieldValue(mapping, SKILL_PATH_FIELD);
             if (path.isPresent()) {
                 return Optional.ofNullable(getStaticStringValue(semanticModel, path.get()))
                         .map(value -> new SkillMetadata(SkillKind.LOCAL_SKILL_SOURCE, value, null));
@@ -542,15 +542,19 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
         return value.toString();
     }
 
-    private Optional<ExpressionNode> getMappingFieldValue(MappingConstructorExpressionNode mappingConstructor,
-                                                          String fieldName) {
+    /**
+     * Returns the value of a field of a mapping constructor: its value expression, or, for a shorthand field such as
+     * {@code {path}}, the field itself, whose value is the variable or constant of the same name.
+     */
+    private Optional<Node> getMappingFieldValue(MappingConstructorExpressionNode mappingConstructor,
+                                                String fieldName) {
         for (MappingFieldNode field : mappingConstructor.fields()) {
             if (!(field instanceof SpecificFieldNode specificField)) {
                 continue;
             }
             String name = specificField.fieldName().toSourceCode().trim();
             if (fieldName.equals(name) || ("\"" + fieldName + "\"").equals(name)) {
-                return specificField.valueExpr();
+                return Optional.of(specificField.valueExpr().map(Node.class::cast).orElse(specificField));
             }
         }
         return Optional.empty();
@@ -586,7 +590,7 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
      * Resolves an expression to a compile-time string value: a string literal, a string template without
      * interpolations, or a reference to a string constant. Returns {@code null} for anything else.
      */
-    private String getStaticStringValue(SemanticModel semanticModel, ExpressionNode expression) {
+    private String getStaticStringValue(SemanticModel semanticModel, Node expression) {
         if (expression instanceof BasicLiteralNode literal && literal.kind() == SyntaxKind.STRING_LITERAL) {
             return stringLiteralValue(literal.literalToken().text());
         }
@@ -602,12 +606,19 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
             return text.toString();
         }
         if (expression instanceof NameReferenceNode) {
-            return semanticModel.symbol(expression)
-                    .filter(symbol -> symbol.kind() == SymbolKind.CONSTANT)
-                    .map(symbol -> constStringValue(((ConstantSymbol) symbol).constValue()))
-                    .orElse(null);
+            return constantStringValue(semanticModel.symbol(expression));
+        }
+        if (expression instanceof SpecificFieldNode shorthand) {
+            // `{path}` is `{path: path}`: the value is the constant named by the field.
+            return constantStringValue(semanticModel.symbol(shorthand));
         }
         return null;
+    }
+
+    private String constantStringValue(Optional<Symbol> symbol) {
+        return symbol.filter(value -> value.kind() == SymbolKind.CONSTANT)
+                .map(value -> constStringValue(((ConstantSymbol) value).constValue()))
+                .orElse(null);
     }
 
     private Node unwrapCheck(Node element) {
