@@ -10,6 +10,18 @@ This file documents all significant changes made to the Ballerina AI package acr
   `ai:ModelProvider` implementations, which must implement both methods. A text stream from `generateAsStream`
   ends with an `ai:LlmInvalidGenerationError` when the model stops at its token limit or its content filter.
   Providers can implement `generateAsStream` with `ai:toTextStream`, which turns a chunk stream into its text
+  fragments.
+
+
+## [1.19.0] - 2026-12-21
+
+### Added
+- [Add Agent Skills Support to AI Agents](https://github.com/wso2/product-integrator/issues/2758)
+
+
+## [1.18.0] - 2026-11-30
+
+### Added
 - [Add `A2aToolKit` to expose a remote A2A agent as a single tool for an agent](https://github.com/ballerina-platform/ballerina-library/issues/9912)
 
 ### Fixed

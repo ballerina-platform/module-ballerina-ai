@@ -88,6 +88,9 @@ import java.util.Optional;
  *     <li>Any other toolkit: its variable/type name, marked as {@link ToolKind#TOOLKIT}.</li>
  * </ul>
  *
+ * <p>Skill entries in the agent's `skills` list are collected too: a local skill source with a literal `path`, an
+ * inline skill with a literal `name`, or a variable of either type recorded under its variable name.
+ *
  * <p>Additionally, when the agent's `model` or `memory` argument is a direct reference to an `init` parameter, the
  * parameter's name is recorded — telling consumers which constructor inputs supply the model provider and the memory.
  */
@@ -100,6 +103,13 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
     private static final String BASE_TOOLKIT_NAME = "BaseToolKit";
     private static final String INIT_METHOD_NAME = "init";
     private static final String TOOLS_ARG_NAME = "tools";
+    private static final String SKILLS_ARG_NAME = "skills";
+    private static final String LOCAL_SKILL_SOURCE_NAME = "LocalSkillSource";
+    private static final String PACKAGED_SKILL_SOURCE_NAME = "PackagedSkillSource";
+    private static final String SKILL_RESOURCE_PATH_FIELD = "resourcePath";
+    private static final String SKILL_NAME = "Skill";
+    private static final String SKILL_PATH_FIELD = "path";
+    private static final String SKILL_NAME_FIELD = "name";
     private static final String MODEL_ARG_NAME = "model";
     private static final String MEMORY_ARG_NAME = "memory";
     private static final String SYSTEM_PROMPT_ARG_NAME = "systemPrompt";
@@ -135,6 +145,7 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                 .map(method -> getAgentNewExpressions(semanticModel, method))
                 .orElse(List.of());
         List<ToolMetadata> tools = getTools(analysisContext, agentNewExpressions);
+        List<SkillMetadata> skills = getSkills(semanticModel, agentNewExpressions);
         List<String> initParameterNames = initMethod.map(this::getParameterNames).orElse(List.of());
         String modelProviderParamName =
                 getInjectedParameterName(semanticModel, agentNewExpressions, MODEL_ARG_NAME, initParameterNames);
@@ -142,7 +153,7 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                 getInjectedParameterName(semanticModel, agentNewExpressions, MEMORY_ARG_NAME, initParameterNames);
         SystemPromptMetadata systemPrompt = getSystemPrompt(semanticModel, agentNewExpressions);
         this.modifierContextMap.computeIfAbsent(context.documentId(), document -> new ModifierContext())
-                .add(classDefinitionNode, new AgentMetadataConfig(aiModulePrefix.get(), tools, systemPrompt,
+                .add(classDefinitionNode, new AgentMetadataConfig(aiModulePrefix.get(), tools, skills, systemPrompt,
                         modelProviderParamName, memoryParamName));
     }
 
@@ -215,6 +226,73 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
             }
         }
         return new ArrayList<>(tools.values());
+    }
+
+    /**
+     * Collects the statically identifiable skill entries from the `skills` argument of every `ai:Agent` constructed
+     * within the `init` method. An inline mapping is classified by its fields: `resourcePath` makes it a packaged skill
+     * source, `path` a local skill source and `name` an inline skill, recorded only when the value resolves
+     * statically. A variable reference is classified by its type and recorded under its variable name. Anything else
+     * is skipped.
+     */
+    private List<SkillMetadata> getSkills(SemanticModel semanticModel, List<NewExpressionNode> agentNewExpressions) {
+        TypeSymbol localSkillSourceType = getAiType(semanticModel, LOCAL_SKILL_SOURCE_NAME);
+        TypeSymbol packagedSkillSourceType = getAiType(semanticModel, PACKAGED_SKILL_SOURCE_NAME);
+        TypeSymbol skillType = getAiType(semanticModel, SKILL_NAME);
+        List<SkillMetadata> skills = new ArrayList<>();
+        for (NewExpressionNode newExpression : agentNewExpressions) {
+            Optional<ListConstructorExpressionNode> skillsList = getNamedArgumentValue(newExpression, SKILLS_ARG_NAME)
+                    .filter(ListConstructorExpressionNode.class::isInstance)
+                    .map(ListConstructorExpressionNode.class::cast);
+            if (skillsList.isEmpty()) {
+                continue;
+            }
+            for (Node element : skillsList.get().expressions()) {
+                getSkillMetadata(semanticModel, localSkillSourceType, packagedSkillSourceType, skillType, element)
+                        .filter(skill -> !skills.contains(skill))
+                        .ifPresent(skills::add);
+            }
+        }
+        return skills;
+    }
+
+    private Optional<SkillMetadata> getSkillMetadata(SemanticModel semanticModel, TypeSymbol localSkillSourceType,
+                                                     TypeSymbol packagedSkillSourceType, TypeSymbol skillType,
+                                                     Node element) {
+        Node skill = unwrapCheck(element);
+        if (skill instanceof MappingConstructorExpressionNode mapping) {
+            Optional<Node> resourcePath = getMappingFieldValue(mapping, SKILL_RESOURCE_PATH_FIELD);
+            if (resourcePath.isPresent()) {
+                return Optional.ofNullable(getStaticStringValue(semanticModel, resourcePath.get()))
+                        .map(value -> new SkillMetadata(SkillKind.PACKAGED_SKILL_SOURCE, value, null));
+            }
+            Optional<Node> path = getMappingFieldValue(mapping, SKILL_PATH_FIELD);
+            if (path.isPresent()) {
+                return Optional.ofNullable(getStaticStringValue(semanticModel, path.get()))
+                        .map(value -> new SkillMetadata(SkillKind.LOCAL_SKILL_SOURCE, value, null));
+            }
+            return getMappingFieldValue(mapping, SKILL_NAME_FIELD)
+                    .map(name -> getStaticStringValue(semanticModel, name))
+                    .map(value -> new SkillMetadata(SkillKind.INLINE_SKILL, null, value));
+        }
+        if (!(skill instanceof NameReferenceNode) && !(skill instanceof FieldAccessExpressionNode)) {
+            return Optional.empty();
+        }
+        Optional<String> variableName = getReferenceName(skill);
+        Optional<TypeSymbol> type = semanticModel.typeOf(skill);
+        if (variableName.isEmpty() || type.isEmpty()) {
+            return Optional.empty();
+        }
+        if (subtypeOf(type.get(), localSkillSourceType)) {
+            return Optional.of(new SkillMetadata(SkillKind.LOCAL_SKILL_SOURCE, null, variableName.get()));
+        }
+        if (subtypeOf(type.get(), packagedSkillSourceType)) {
+            return Optional.of(new SkillMetadata(SkillKind.PACKAGED_SKILL_SOURCE, null, variableName.get()));
+        }
+        if (subtypeOf(type.get(), skillType)) {
+            return Optional.of(new SkillMetadata(SkillKind.INLINE_SKILL, null, variableName.get()));
+        }
+        return Optional.empty();
     }
 
     private List<String> getParameterNames(FunctionDefinitionNode method) {
@@ -431,21 +509,75 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                                                    String fieldName) {
         return getMappingFieldValue(mappingConstructor, fieldName)
                 .filter(value -> value.kind() == SyntaxKind.STRING_LITERAL)
-                .map(value -> {
-                    String literal = ((BasicLiteralNode) value).literalToken().text();
-                    return literal.substring(1, literal.length() - 1);
-                });
+                .map(value -> stringLiteralValue(((BasicLiteralNode) value).literalToken().text()));
     }
 
-    private Optional<ExpressionNode> getMappingFieldValue(MappingConstructorExpressionNode mappingConstructor,
-                                                          String fieldName) {
+    /**
+     * Returns the value of a string literal, given its source text with the quotes. Its escape sequences (tab,
+     * newline, carriage return, backslash, double quote and Unicode code point) are decoded, so the value is the one
+     * the program sees. A literal the compiler reports as invalid still reaches the plugin, so an escape that is not
+     * well formed, such as an empty or out-of-range code point, is kept as written rather than decoded.
+     */
+    static String stringLiteralValue(String literalText) {
+        String body = literalText.substring(1, literalText.length() - 1);
+        StringBuilder value = new StringBuilder(body.length());
+        for (int i = 0; i < body.length(); i++) {
+            char character = body.charAt(i);
+            if (character != '\\' || i + 1 == body.length()) {
+                value.append(character);
+                continue;
+            }
+            char escaped = body.charAt(++i);
+            switch (escaped) {
+                case 't' -> value.append('\t');
+                case 'n' -> value.append('\n');
+                case 'r' -> value.append('\r');
+                case '\\', '"' -> value.append(escaped);
+                case 'u' -> {
+                    int close = body.indexOf('}', i);
+                    int codePoint = body.startsWith("{", i + 1) && close > i + 2
+                            ? hexCodePoint(body.substring(i + 2, close)) : -1;
+                    if (codePoint < 0) {
+                        value.append('\\').append(escaped);
+                    } else {
+                        value.appendCodePoint(codePoint);
+                        i = close;
+                    }
+                }
+                default -> value.append('\\').append(escaped);
+            }
+        }
+        return value.toString();
+    }
+
+    /**
+     * Returns the value of a field of a mapping constructor: its value expression, or, for a shorthand field such as
+     * {@code {path}}, the field itself, whose value is the variable or constant of the same name.
+     */
+    /**
+     * The code point that up to six hex digits name, or -1 if they are not hex digits or name no code point.
+     */
+    private static int hexCodePoint(String hex) {
+        if (hex.length() > 6 || !hex.chars().allMatch(digit -> Character.digit(digit, 16) >= 0)) {
+            return -1;
+        }
+        int codePoint = Integer.parseInt(hex, 16);
+        return Character.isValidCodePoint(codePoint) ? codePoint : -1;
+    }
+
+    private Optional<Node> getMappingFieldValue(MappingConstructorExpressionNode mappingConstructor,
+                                                String fieldName) {
         for (MappingFieldNode field : mappingConstructor.fields()) {
             if (!(field instanceof SpecificFieldNode specificField)) {
                 continue;
             }
             String name = specificField.fieldName().toSourceCode().trim();
+            // A quoted identifier, such as 'path, names the same field as path.
+            if (name.startsWith("'")) {
+                name = name.substring(1);
+            }
             if (fieldName.equals(name) || ("\"" + fieldName + "\"").equals(name)) {
-                return specificField.valueExpr();
+                return Optional.of(specificField.valueExpr().map(Node.class::cast).orElse(specificField));
             }
         }
         return Optional.empty();
@@ -481,10 +613,9 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
      * Resolves an expression to a compile-time string value: a string literal, a string template without
      * interpolations, or a reference to a string constant. Returns {@code null} for anything else.
      */
-    private String getStaticStringValue(SemanticModel semanticModel, ExpressionNode expression) {
+    private String getStaticStringValue(SemanticModel semanticModel, Node expression) {
         if (expression instanceof BasicLiteralNode literal && literal.kind() == SyntaxKind.STRING_LITERAL) {
-            String text = literal.literalToken().text();
-            return text.substring(1, text.length() - 1);
+            return stringLiteralValue(literal.literalToken().text());
         }
         if (expression instanceof TemplateExpressionNode template
                 && template.kind() == SyntaxKind.STRING_TEMPLATE_EXPRESSION) {
@@ -498,12 +629,19 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
             return text.toString();
         }
         if (expression instanceof NameReferenceNode) {
-            return semanticModel.symbol(expression)
-                    .filter(symbol -> symbol.kind() == SymbolKind.CONSTANT)
-                    .map(symbol -> constStringValue(((ConstantSymbol) symbol).constValue()))
-                    .orElse(null);
+            return constantStringValue(semanticModel.symbol(expression));
+        }
+        if (expression instanceof SpecificFieldNode shorthand) {
+            // `{path}` is `{path: path}`: the value is the constant named by the field.
+            return constantStringValue(semanticModel.symbol(shorthand));
         }
         return null;
+    }
+
+    private String constantStringValue(Optional<Symbol> symbol) {
+        return symbol.filter(value -> value.kind() == SymbolKind.CONSTANT)
+                .map(value -> constStringValue(((ConstantSymbol) value).constValue()))
+                .orElse(null);
     }
 
     private Node unwrapCheck(Node element) {
