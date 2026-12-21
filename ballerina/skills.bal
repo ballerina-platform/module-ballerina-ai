@@ -188,8 +188,9 @@ isolated function loadLocalSkill(string dir) returns SkillInfo|Error {
 }
 
 isolated function loadPackagedSkills(string resourcePath) returns SkillInfo[]|Error {
-    string dir = re `^/+|/+$`.replaceAll(resourcePath.trim(), "");
-    if dir.length() == 0 || re `[/\\]`.split(dir).indexOf("..") !is () || dir.includes("\\") {
+    // A trailing slash is ignored; a leading one would make the path absolute, so it is refused.
+    string dir = re `/+$`.replaceAll(resourcePath.trim(), "");
+    if dir.length() == 0 || dir.startsWith("/") || re `[/\\]`.split(dir).indexOf("..") !is () || dir.includes("\\") {
         return error Error(string `Invalid packaged skill path '${resourcePath}': use a path relative to the ` +
             "'resources' directory, separated by '/', without '..'");
     }

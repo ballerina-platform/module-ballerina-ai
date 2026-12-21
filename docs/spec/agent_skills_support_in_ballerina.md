@@ -197,7 +197,7 @@ For each `LocalSkillSource`:
 
 For each `PackagedSkillSource`:
 
-- `resourcePath` is relative to the package's `resources` directory, which `bal build` bundles into the executable. It must be separated by `/`, and must not be absolute or contain `..`; otherwise agent initialization fails.
+- `resourcePath` is relative to the package's `resources` directory, which `bal build` bundles into the executable. It must be separated by `/`, and must not be absolute (start with `/`) or contain `..`; a trailing slash is ignored. Otherwise agent initialization fails.
 - The same rules as for a `LocalSkillSource` decide between a single skill directory and a parent directory of skills, and a `resourcePath` with no packaged files under it fails agent initialization.
 - The files are read from the bundled resources, not from the file system, so the skill is found wherever the program runs: with `bal run`, with `java -jar` from any directory, with `bal test`, and from a GraalVM native image.
 - The recommended layout is `resources/<package>/<agent>/skills/<skill-name>/`. `bal build` merges the `resources` directories of the program and all its dependencies into one namespace, so keep a package's skills under a directory named after the package and the agent, such as `resources/<package>/<agent>/skills/`. This avoids clashes but does not isolate the skills: another package that packages files under the same path adds them, so it can add files to a skill or skills to a directory of skills. Only a file that both packages hold is resolved to one of them, and `bal build` warns about it.

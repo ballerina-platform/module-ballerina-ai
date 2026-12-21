@@ -377,6 +377,7 @@ function testInvalidPackagedSkillPathFails(string resourcePath) {
 function invalidPackagedSkillPathData() returns string[][] => [
     [""],
     ["/"],
+    ["/ai_tests/skills"],
     ["../outside/skills"],
     ["pkg/../../skills"],
     ["pkg\\agent\\skills"]

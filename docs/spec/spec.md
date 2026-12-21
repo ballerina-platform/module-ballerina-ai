@@ -1932,7 +1932,7 @@ A packaged skill is read from the resources bundled into the executable, not fro
 same way wherever the program runs: with `bal run`, with `java -jar` from any directory, with `bal test`, and from a
 GraalVM native image. Nothing has to be deployed beside the program.
 
-- `resourcePath` is separated by `/` and must not be absolute or contain `..`; leading and trailing slashes are
+- `resourcePath` is separated by `/` and must not be absolute (start with `/`) or contain `..`; a trailing slash is
   ignored. An invalid path fails `init`.
 - The recommended layout is `resources/<package>/<agent>/skills/<skill-name>/`.
 - `bal build` merges the `resources` directories of the program and all its dependencies into one namespace. The
