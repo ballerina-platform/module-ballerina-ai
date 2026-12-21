@@ -98,14 +98,16 @@ function testLocalSkillListsOnlyResourcesInsideTheSkill() returns error? {
     check file:remove(root, file:RECURSIVE);
 }
 
-// Creates a symbolic link with `ln -s`; false where that is not available, such as on Windows.
+// Creates a symbolic link with `ln -s`. Returns false unless a link was created: `ln` may be missing, and on Windows
+// the `ln` of Git for Windows succeeds by copying the target, which would make the "outside" files part of the skill.
 isolated function createSymbolicLink(string link, string target) returns boolean {
     os:Process|os:Error process = os:exec({value: "ln", arguments: ["-s", target, link]});
     if process is os:Error {
         return false;
     }
     int|os:Error exitCode = process.waitForExit();
-    return exitCode is int && exitCode == 0;
+    boolean|file:Error isLink = file:test(link, file:IS_SYMLINK);
+    return exitCode is int && exitCode == 0 && isLink is boolean && isLink;
 }
 
 @test:Config {groups: ["skills"]}
