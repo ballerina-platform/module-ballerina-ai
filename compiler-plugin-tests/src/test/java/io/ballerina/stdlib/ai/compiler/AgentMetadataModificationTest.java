@@ -201,6 +201,22 @@ public class AgentMetadataModificationTest {
     }
 
     @Test
+    public void testAgentMetadataAnnotationDecodesToolAndPromptLiterals() {
+        String modifiedSource = getModifiedSourceForProject("11_escaped_tool_and_prompt_values");
+        String metadata = agentMetadataAnnotation(modifiedSource);
+        // The tool's @display label and icon path, the tool config's name (a code point escape) and the system prompt
+        // are decoded, then escaped once, so each generated literal has the value the program sees.
+        Assert.assertTrue(metadata.contains("{name: \"createSchedule\", kind: ai:FUNCTION_TOOL, "
+                        + "label: \"Create \\\"Schedule\\\"\", icon: \"icons\\\\schedule.png\"}"),
+                "Expected the decoded @display label and icon: " + metadata);
+        Assert.assertTrue(metadata.contains("{name: \"searchTool\", kind: ai:FUNCTION_TOOL}"),
+                "Expected the decoded tool config name: " + metadata);
+        Assert.assertTrue(metadata.contains("systemPrompt: {role: \"Say \\\"hi\\\"\", "
+                        + "instructions: \"Read C:\\\\tools first.\"}"),
+                "Expected the decoded system prompt: " + metadata);
+    }
+
+    @Test
     public void testAgentMetadataAnnotationWithShorthandFields() {
         String modifiedSource = getModifiedSourceForProject("10_shorthand_skill_fields");
         // `{path}` is `{path: path}`: a shorthand field's value is the constant of the same name, so each entry and the
