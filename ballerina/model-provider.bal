@@ -137,10 +137,13 @@ class TextContentIterator {
         while true {
             record {|ChatMessageChunk value;|}|Error? next = self.chunks.next();
             if next !is record {|ChatMessageChunk value;|} {
-                // An error from the stream itself, such as one the model sent, carries more detail than
-                // the incomplete-answer error, so it takes priority.
                 Error? incompleteAnswer = self.incompleteAnswer;
-                return next is () && incompleteAnswer is Error ? incompleteAnswer : next;
+                if incompleteAnswer is () {
+                    return next;
+                }
+                // The answer is incomplete either way. An error from the stream itself, such as one the model
+                // sent, carries more detail, so its message is kept and the error is the cause.
+                return next is Error ? error LlmInvalidGenerationError(next.message(), next) : incompleteAnswer;
             }
             if self.incompleteAnswer is Error {
                 // The answer has ended; read the rest of the response, such as its usage event.

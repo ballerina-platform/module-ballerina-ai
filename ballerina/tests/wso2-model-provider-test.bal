@@ -1700,8 +1700,9 @@ function testTextStreamKeepsProviderErrorAfterIncompleteFinish() returns error? 
     }
     test:assertEquals(first.value, "Hello");
     record {|string value;|}|Error? second = textStream.next();
-    if second !is LlmInvalidResponseError {
-        test:assertFail("Expected the model's error, not the incomplete-answer error");
+    if second !is LlmInvalidGenerationError {
+        test:assertFail("Expected an LlmInvalidGenerationError for the incomplete answer");
     }
     test:assertEquals(second.message(), "gateway failed");
+    test:assertTrue(second.cause() is LlmInvalidResponseError, "Expected the model's error as the cause");
 }
