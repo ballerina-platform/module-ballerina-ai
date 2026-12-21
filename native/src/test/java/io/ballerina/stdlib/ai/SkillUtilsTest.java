@@ -169,6 +169,28 @@ public class SkillUtilsTest {
     }
 
     @Test
+    public void testDirectoryEntryRefusesSkillOutsideResources() throws IOException {
+        Path classes = tempDir.resolve("classes");
+        // A skill outside the resources directory, but still in the class-path entry.
+        Path elsewhere = classes.resolve("elsewhere");
+        write(elsewhere.resolve("a/skills/x/SKILL.md"), "outside skill");
+        write(elsewhere.resolve("a/skills/x/references/rules.md"), "outside rules");
+        Files.createDirectories(classes.resolve("resources"));
+        try {
+            // resources/p leads to it through a linked parent directory.
+            Files.createSymbolicLink(classes.resolve("resources/p"), elsewhere);
+        } catch (UnsupportedOperationException | IOException e) {
+            throw new org.testng.SkipException("Symbolic links are not supported: " + e.getMessage());
+        }
+        setClassPath(classes);
+
+        Assert.assertEquals(SkillUtils.listFiles(SKILL_DIR), List.of());
+        Assert.assertEquals(SkillUtils.listFiles(SKILLS_DIR), List.of());
+        Assert.assertThrows(NoSuchFileException.class, () -> SkillUtils.readFile(SKILL_DIR, "SKILL.md"));
+        Assert.assertThrows(NoSuchFileException.class, () -> SkillUtils.readFile(SKILL_DIR, "references/rules.md"));
+    }
+
+    @Test
     public void testMissingPathGivesEmptyList() throws IOException {
         Path classes = tempDir.resolve("classes");
         write(classes.resolve("resources/p/a/skills/x/SKILL.md"), "dir skill");

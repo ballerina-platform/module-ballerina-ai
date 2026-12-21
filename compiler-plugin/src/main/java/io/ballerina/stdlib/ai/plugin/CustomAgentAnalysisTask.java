@@ -515,7 +515,8 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
     /**
      * Returns the value of a string literal, given its source text with the quotes. Its escape sequences (tab,
      * newline, carriage return, backslash, double quote and Unicode code point) are decoded, so the value is the one
-     * the program sees. The compiler has already checked the literal, so the escapes are well formed.
+     * the program sees. A literal the compiler reports as invalid still reaches the plugin, so an escape that is not
+     * well formed, such as an empty or out-of-range code point, is kept as written rather than decoded.
      */
     static String stringLiteralValue(String literalText) {
         String body = literalText.substring(1, literalText.length() - 1);
@@ -531,12 +532,19 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                 case 't' -> value.append('\t');
                 case 'n' -> value.append('\n');
                 case 'r' -> value.append('\r');
+                case '\\', '"' -> value.append(escaped);
                 case 'u' -> {
                     int close = body.indexOf('}', i);
-                    value.appendCodePoint(Integer.parseInt(body.substring(i + 2, close), 16));
-                    i = close;
+                    int codePoint = body.startsWith("{", i + 1) && close > i + 2
+                            ? hexCodePoint(body.substring(i + 2, close)) : -1;
+                    if (codePoint < 0) {
+                        value.append('\\').append(escaped);
+                    } else {
+                        value.appendCodePoint(codePoint);
+                        i = close;
+                    }
                 }
-                default -> value.append(escaped);
+                default -> value.append('\\').append(escaped);
             }
         }
         return value.toString();
@@ -546,6 +554,17 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
      * Returns the value of a field of a mapping constructor: its value expression, or, for a shorthand field such as
      * {@code {path}}, the field itself, whose value is the variable or constant of the same name.
      */
+    /**
+     * The code point that up to six hex digits name, or -1 if they are not hex digits or name no code point.
+     */
+    private static int hexCodePoint(String hex) {
+        if (hex.length() > 6 || !hex.chars().allMatch(digit -> Character.digit(digit, 16) >= 0)) {
+            return -1;
+        }
+        int codePoint = Integer.parseInt(hex, 16);
+        return Character.isValidCodePoint(codePoint) ? codePoint : -1;
+    }
+
     private Optional<Node> getMappingFieldValue(MappingConstructorExpressionNode mappingConstructor,
                                                 String fieldName) {
         for (MappingFieldNode field : mappingConstructor.fields()) {
@@ -553,6 +572,10 @@ class CustomAgentAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisContext>
                 continue;
             }
             String name = specificField.fieldName().toSourceCode().trim();
+            // A quoted identifier, such as 'path, names the same field as path.
+            if (name.startsWith("'")) {
+                name = name.substring(1);
+            }
             if (fieldName.equals(name) || ("\"" + fieldName + "\"").equals(name)) {
                 return Optional.of(specificField.valueExpr().map(Node.class::cast).orElse(specificField));
             }

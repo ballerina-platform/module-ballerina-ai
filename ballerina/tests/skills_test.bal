@@ -15,7 +15,9 @@
 // under the License.
 
 import ballerina/file;
+import ballerina/io;
 import ballerina/jballerina.java;
+import ballerina/os;
 import ballerina/test;
 
 const SKILLS_RESOURCES = "tests/resources/skills";
@@ -69,6 +71,41 @@ function testMissingSkillPathFails() {
         test:assertFail("Expected an error for a missing skill path");
     }
     test:assertTrue(skills.message().includes("does not exist"), skills.message());
+}
+
+@test:Config {groups: ["skills"]}
+function testLocalSkillListsOnlyResourcesInsideTheSkill() returns error? {
+    string root = check file:createTempDir();
+    string outside = check file:joinPath(root, "outside");
+    check file:createDir(outside);
+    check io:fileWriteString(check file:joinPath(outside, "secret.md"), "secret");
+    string skillDir = check file:joinPath(root, "linked-skill");
+    string references = check file:joinPath(skillDir, "references");
+    check file:createDir(references, file:RECURSIVE);
+    check io:fileWriteString(check file:joinPath(skillDir, SKILL_FILE_NAME),
+        "---\nname: linked-skill\ndescription: A skill with linked resources.\n---\n\nRead the references.");
+    check io:fileWriteString(check file:joinPath(references, "rules.md"), "rules");
+    // A link to a file outside the skill, a link to the whole outside directory, and a link that stays inside.
+    boolean linked = createSymbolicLink(check file:joinPath(references, "secret.md"),
+            check file:joinPath(outside, "secret.md"))
+        && createSymbolicLink(check file:joinPath(skillDir, ASSETS_DIR), outside)
+        && createSymbolicLink(check file:joinPath(references, "alias.md"), check file:joinPath(references, "rules.md"));
+    if linked {
+        map<SkillInfo> skills = check loadSkills([{path: skillDir}]);
+        // The names of files outside the skill are not listed: reading them is refused, and the model must not see them.
+        test:assertEquals(skills.get("linked-skill").resources, ["references/alias.md", "references/rules.md"]);
+    }
+    check file:remove(root, file:RECURSIVE);
+}
+
+// Creates a symbolic link with `ln -s`; false where that is not available, such as on Windows.
+isolated function createSymbolicLink(string link, string target) returns boolean {
+    os:Process|os:Error process = os:exec({value: "ln", arguments: ["-s", target, link]});
+    if process is os:Error {
+        return false;
+    }
+    int|os:Error exitCode = process.waitForExit();
+    return exitCode is int && exitCode == 0;
 }
 
 @test:Config {groups: ["skills"]}

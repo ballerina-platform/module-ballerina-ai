@@ -236,6 +236,34 @@ public class AgentMetadataModificationTest {
     }
 
     @Test
+    public void testAgentMetadataAnnotationWithQuotedFieldNames() {
+        String modifiedSource = getModifiedSourceForProject("12_quoted_skill_fields");
+        // `'path` is a quoted identifier for `path`, so these fields are read as if written without the quote.
+        Assert.assertTrue(agentMetadataAnnotation(modifiedSource).contains("skills: ["
+                        + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"./skills\"}, "
+                        + "{kind: ai:PACKAGED_SKILL_SOURCE, path: \"support/supportAgent/skills\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"faq\"}], "
+                        + "systemPrompt: {role: \"Support Agent\", instructions: \"Help customers.\"}"),
+                "Expected the quoted fields in agentMetadata: " + agentMetadataAnnotation(modifiedSource));
+    }
+
+    @Test
+    public void testInvalidUnicodeEscapeIsReportedNotThrown() {
+        // An empty, out-of-range or non-hex code point escape is a compile error; the plugin still runs on the
+        // literal, and must leave the compiler to report it rather than fail.
+        BuildProject project = BuildProject.load(getEnvironmentBuilder(),
+                RESOURCE_DIRECTORY.resolve("13_invalid_unicode_escape"));
+        DiagnosticResult pluginDiagnostics = project.currentPackage().runCodeGenAndModifyPlugins();
+        Assert.assertTrue(pluginDiagnostics.errors().stream()
+                        .noneMatch(error -> error.message().contains("Exception")),
+                "Expected no exception from the compiler plugin: " + pluginDiagnostics.errors());
+        DiagnosticResult compilation = project.currentPackage().getCompilation().diagnosticResult();
+        Assert.assertTrue(compilation.errors().stream()
+                        .anyMatch(error -> error.message().contains("escape")),
+                "Expected the compiler to report the invalid escapes: " + compilation.errors());
+    }
+
+    @Test
     public void testAgentMetadataAnnotationForEdgeCases() {
         String modifiedSource = getModifiedSourceForProject("07_edge_cases");
         // `tools = <variable>` is not a list literal, so no tools are read, but the model parameter is still

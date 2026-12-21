@@ -353,6 +353,9 @@ isolated function warnSpecViolations(string name, string description, string? di
 }
 
 isolated function listLocalResources(string skillDir) returns string[]|error {
+    // Only files whose real path is in the skill's directory are listed: `readSkillResource` refuses the others, and
+    // the names of files a link leads to outside the skill must not reach the model.
+    string realSkillDir = check getRealPath(skillDir);
     string[] resources = [];
     foreach string resourceDir in [REFERENCES_DIR, ASSETS_DIR] {
         string resourceDirPath = check file:joinPath(skillDir, resourceDir);
@@ -360,12 +363,26 @@ isolated function listLocalResources(string skillDir) returns string[]|error {
             continue;
         }
         foreach file:MetaData entry in check file:readDir(resourceDirPath) {
-            if !entry.dir {
+            if !entry.dir && isInsideDir(realSkillDir, entry.absPath) {
                 resources.push(string `${resourceDir}/${check file:basename(entry.absPath)}`);
             }
         }
     }
     return resources.sort();
+}
+
+# Whether a path's real path, with every symbolic link resolved, is in a directory.
+#
+# + realDir - The real path of the directory
+# + path - The path to check
+# + return - `true` if the path resolves to a file or directory in `realDir`, `false` otherwise
+isolated function isInsideDir(string realDir, string path) returns boolean {
+    string|Error realPath = getRealPath(path);
+    if realPath is Error {
+        return false;
+    }
+    string|error relative = file:relativePath(realDir, realPath);
+    return relative is string && !relative.startsWith("..");
 }
 
 # Builds the skill catalog that is added to the system prompt.

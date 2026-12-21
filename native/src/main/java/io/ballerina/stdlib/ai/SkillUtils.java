@@ -188,9 +188,12 @@ public final class SkillUtils {
                 }
             }
             Path root = entry.toRealPath();
-            // The skill's own directory bounds what a link in it can name, as for a local skill.
+            // The skill's own directory bounds what a link in it can name, as for a local skill. It must itself be in
+            // the entry's resources directory, even when a linked parent directory leads to it.
             Path skill = realPath(resolve(root, dirSegments));
-            if (skill == null || !skill.startsWith(root) || directoryFile(skill, root, skillMd) == null) {
+            Path resources = realPath(root.resolve(RESOURCES_DIR));
+            if (skill == null || resources == null || !skill.startsWith(resources)
+                    || directoryFile(skill, root, skillMd) == null) {
                 continue;
             }
             Path path = directoryFile(skill, root, file);
@@ -352,8 +355,11 @@ public final class SkillUtils {
     private static List<String> listDirectory(Path entry, List<String> dirSegments) throws IOException {
         Path root = entry.toRealPath();
         Path dir = resolve(root, dirSegments);
-        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || !dir.toRealPath().startsWith(root)) {
-            // A linked directory is not listed, even if it stays under the entry: Files.walk wouldn't descend it.
+        Path resources = realPath(root.resolve(RESOURCES_DIR));
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || resources == null
+                || !dir.toRealPath().startsWith(resources)) {
+            // A linked directory is not listed, even if it stays under the entry: Files.walk wouldn't descend it. A
+            // directory a linked parent leads out of the resources directory is not listed either.
             return List.of();
         }
         Path realDir = dir.toRealPath();
