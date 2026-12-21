@@ -164,6 +164,106 @@ public class AgentMetadataModificationTest {
     }
 
     @Test
+    public void testAgentMetadataAnnotationWithSkills() {
+        String modifiedSource = getModifiedSourceForProject("08_custom_agent_with_skills");
+        // A literal (const-referenced) path, a `LocalSkillSource` variable, a literal packaged resource path, a
+        // `PackagedSkillSource` variable, an `ai:Skill` variable, and an inline skill with a literal name are
+        // recorded in order. The local source whose path comes from a function call
+        // cannot be resolved statically and is skipped.
+        Assert.assertTrue(modifiedSource.contains(
+                        "@display {label: \"SupportAgent\", agentMetadata: {tools: [], skills: ["
+                                + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"./skills\"}, "
+                                + "{kind: ai:LOCAL_SKILL_SOURCE, name: \"sharedSkills\"}, "
+                                + "{kind: ai:PACKAGED_SKILL_SOURCE, path: "
+                                + "\"support/supportAgent/skills/refunds\"}, "
+                                + "{kind: ai:PACKAGED_SKILL_SOURCE, name: \"policySkills\"}, "
+                                + "{kind: ai:INLINE_SKILL, name: \"toneSkill\"}, "
+                                + "{kind: ai:INLINE_SKILL, name: \"escalation\"}], "
+                                + "systemPrompt: {role: \"Support Agent\", instructions: \"Help customers.\"}, "
+                                + "modelProvider: {parameterName: \"model\"}}}"),
+                "Expected the statically identifiable skill entries to be recorded in agentMetadata");
+        Assert.assertFalse(agentMetadataAnnotation(modifiedSource).contains("dynamic-skills"),
+                "A skill source whose path is not statically known must be skipped");
+    }
+
+    @Test
+    public void testAgentMetadataAnnotationDecodesStringLiterals() {
+        String modifiedSource = getModifiedSourceForProject("09_escaped_skill_values");
+        // The Windows path, the quoted name and the code point escape in the resource path are each decoded, then
+        // escaped once, so the generated literal has the value the program loads. A constant's line breaks, tabs and
+        // other control characters are escaped, not replaced with a space.
+        Assert.assertTrue(agentMetadataAnnotation(modifiedSource).contains("skills: ["
+                        + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"C:\\\\skills\"}, "
+                        + "{kind: ai:PACKAGED_SKILL_SOURCE, path: \"support/agent/skills\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"say \\\"hi\\\"\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"first\\nsecond\"}, "
+                        + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"./skills\\r\\n\\tv2\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"bell\\u{7}\"}]"),
+                "Expected the decoded skill values in agentMetadata: " + agentMetadataAnnotation(modifiedSource));
+        // A system prompt from a constant keeps its line break too.
+        Assert.assertTrue(agentMetadataAnnotation(modifiedSource).contains(
+                        "systemPrompt: {role: \"Support Agent\", instructions: \"Help customers.\\nBe brief.\"}"),
+                "Expected the escaped line break in the system prompt: " + agentMetadataAnnotation(modifiedSource));
+    }
+
+    @Test
+    public void testAgentMetadataAnnotationDecodesToolAndPromptLiterals() {
+        String modifiedSource = getModifiedSourceForProject("11_escaped_tool_and_prompt_values");
+        String metadata = agentMetadataAnnotation(modifiedSource);
+        // The tool's @display label and icon path, the tool config's name (a code point escape) and the system prompt
+        // are decoded, then escaped once, so each generated literal has the value the program sees.
+        Assert.assertTrue(metadata.contains("{name: \"createSchedule\", kind: ai:FUNCTION_TOOL, "
+                        + "label: \"Create \\\"Schedule\\\"\", icon: \"icons\\\\schedule.png\"}"),
+                "Expected the decoded @display label and icon: " + metadata);
+        Assert.assertTrue(metadata.contains("{name: \"searchTool\", kind: ai:FUNCTION_TOOL}"),
+                "Expected the decoded tool config name: " + metadata);
+        Assert.assertTrue(metadata.contains("systemPrompt: {role: \"Say \\\"hi\\\"\", "
+                        + "instructions: \"Read C:\\\\tools first.\"}"),
+                "Expected the decoded system prompt: " + metadata);
+    }
+
+    @Test
+    public void testAgentMetadataAnnotationWithShorthandFields() {
+        String modifiedSource = getModifiedSourceForProject("10_shorthand_skill_fields");
+        // `{path}` is `{path: path}`: a shorthand field's value is the constant of the same name, so each entry and the
+        // system prompt are recorded, as they would be with the field written out.
+        Assert.assertTrue(agentMetadataAnnotation(modifiedSource).contains("skills: ["
+                        + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"./skills\"}, "
+                        + "{kind: ai:PACKAGED_SKILL_SOURCE, path: \"support/supportAgent/skills\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"faq\"}], "
+                        + "systemPrompt: {role: \"Support Agent\", instructions: \"Answer from the FAQ.\"}"),
+                "Expected the shorthand skill fields in agentMetadata: " + agentMetadataAnnotation(modifiedSource));
+    }
+
+    @Test
+    public void testAgentMetadataAnnotationWithQuotedFieldNames() {
+        String modifiedSource = getModifiedSourceForProject("12_quoted_skill_fields");
+        // `'path` is a quoted identifier for `path`, so these fields are read as if written without the quote.
+        Assert.assertTrue(agentMetadataAnnotation(modifiedSource).contains("skills: ["
+                        + "{kind: ai:LOCAL_SKILL_SOURCE, path: \"./skills\"}, "
+                        + "{kind: ai:PACKAGED_SKILL_SOURCE, path: \"support/supportAgent/skills\"}, "
+                        + "{kind: ai:INLINE_SKILL, name: \"faq\"}], "
+                        + "systemPrompt: {role: \"Support Agent\", instructions: \"Help customers.\"}"),
+                "Expected the quoted fields in agentMetadata: " + agentMetadataAnnotation(modifiedSource));
+    }
+
+    @Test
+    public void testInvalidUnicodeEscapeIsReportedNotThrown() {
+        // An empty, out-of-range or non-hex code point escape is a compile error; the plugin still runs on the
+        // literal, and must leave the compiler to report it rather than fail.
+        BuildProject project = BuildProject.load(getEnvironmentBuilder(),
+                RESOURCE_DIRECTORY.resolve("13_invalid_unicode_escape"));
+        DiagnosticResult pluginDiagnostics = project.currentPackage().runCodeGenAndModifyPlugins();
+        Assert.assertTrue(pluginDiagnostics.errors().stream()
+                        .noneMatch(error -> error.message().contains("Exception")),
+                "Expected no exception from the compiler plugin: " + pluginDiagnostics.errors());
+        DiagnosticResult compilation = project.currentPackage().getCompilation().diagnosticResult();
+        Assert.assertTrue(compilation.errors().stream()
+                        .anyMatch(error -> error.message().contains("escape")),
+                "Expected the compiler to report the invalid escapes: " + compilation.errors());
+    }
+
+    @Test
     public void testAgentMetadataAnnotationForEdgeCases() {
         String modifiedSource = getModifiedSourceForProject("07_edge_cases");
         // `tools = <variable>` is not a list literal, so no tools are read, but the model parameter is still

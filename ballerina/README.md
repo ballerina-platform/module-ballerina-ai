@@ -371,7 +371,65 @@ final ai:A2aToolKit weather = check new ("https://gateway.example.com/agents/wea
 - A credential sent in `clientConfig.auth` or `headers` over plain `http://` to another machine can be read on the network. The toolkit logs a warning when it is created that way. Use `https://` unless the network is trusted; `localhost` and loopback addresses are exempt.
 - Agents that offer the JSON-RPC or the HTTP+JSON binding can be called, and the toolkit uses the one the Agent Card lists first. An agent that offers only gRPC cannot be called.
 
-### 2.5 Define the Memory
+### 2.5 Define Skills
+
+[Agent Skills](https://agentskills.io) package reusable instructions and reference material that teach an agent how to perform a specific kind of task. A skill is a directory with a `SKILL.md` file, and optional `references/` and `assets/` directories:
+
+```
+skills/
+└── expense-report/
+    ├── SKILL.md
+    ├── references/
+    │   └── policy.md
+    └── assets/
+        └── template.csv
+```
+
+`SKILL.md` starts with YAML frontmatter containing the skill's `name` and `description`, followed by the instructions:
+
+```markdown
+---
+name: expense-report
+description: Prepares and validates employee expense reports. Use when the user asks to file, check, or summarize expenses.
+---
+
+1. Check every item against the limits in `references/policy.md`.
+2. Produce the report using the columns in `assets/template.csv`.
+```
+
+Skills are loaded with progressive disclosure: only each skill's name and description are added to the system prompt. The agent loads a skill's full instructions, and the resource files it lists, on demand through the built-in `__activate_skill__` and `__read_skill_resource__` tools. Reading a binary resource (such as an image or a PDF) returns an error, since tool results are text.
+
+A skill source is one of:
+
+- **A local skill source**, `{path: "..."}`: a path to a skill directory, or to a directory of skills, on the file system. A relative path is resolved against the current working directory of the running program, so the skill files must be deployed beside the program.
+- **A packaged skill source**, `{resourcePath: "..."}`: a skill directory, or a directory of skills, in the package's `resources` directory, relative to it. `bal build` bundles `resources` into the executable, so the skills are loaded the same way wherever the program runs, including from a GraalVM native image, and nothing has to be deployed beside it.
+- **An inline skill**: a skill defined in code.
+
+The recommended layout for packaged skills is `resources/<package>/<agent>/skills/<skill-name>/`:
+
+```
+resources/
+└── finance_app/
+    └── expenseAgent/
+        └── skills/
+            └── expense-report/
+                ├── SKILL.md
+                └── references/
+                    └── policy.md
+```
+
+`bal build` merges the `resources` directories of the program and all its dependencies into one namespace, so keep a package's skills under a directory named after the package and the agent, such as `resources/<package>/<agent>/skills/`. This avoids clashes but does not isolate the skills: another package that packages files under the same path adds them, so it can add files to a skill or skills to a directory of skills. Only a file that both packages hold is resolved to one of them, and `bal build` warns about it.
+
+```ballerina
+final ai:Skill toneSkill = {
+    name: "customer-tone",
+    description: "Guidelines for the tone of customer-facing replies. Use when drafting a message to a customer.",
+    instructions: "Be polite and concise. See references/phrases.md for approved phrases.",
+    resources: {"references/phrases.md": "- Thank you for reaching out."}
+};
+```
+
+### 2.6 Define the Memory
 
 The `ai` module manages memory for individual user sessions using `Memory`. By default, agents are configured with memory that has a predefined capacity. To create a stateless agent, set `memory` to `()` when defining the agent. You can also customize the memory capacity or provide your own memory implementation. Example:
 
@@ -379,7 +437,7 @@ The `ai` module manages memory for individual user sessions using `Memory`. By d
 final ai:Memory memory = check new ai:ShortTermMemory(check new ai:InMemoryShortTermMemoryStore(15));
 ```
 
-### 2.6 Define the Agent
+### 2.7 Define the Agent
 
 Create a Ballerina AI agent using the configurations defined earlier:
 
@@ -388,11 +446,13 @@ final ai:Agent mathTutorAgent = check new (
     systemPrompt = systemPrompt,
     model = model,
     tools = [sum, mult, taskManagerTools], // Provide an array of function pointers and toolkit instances
+    // Optional: packaged skills, skill directories and inline skills
+    skills = [{resourcePath: "math_app/mathTutorAgent/skills"}, {path: "./skills"}, toneSkill],
     memory = memory
 );
 ```
 
-### 2.7 Invoke the Agent
+### 2.8 Invoke the Agent
 
 Finally, invoke the agent by calling the `run` method:
 
