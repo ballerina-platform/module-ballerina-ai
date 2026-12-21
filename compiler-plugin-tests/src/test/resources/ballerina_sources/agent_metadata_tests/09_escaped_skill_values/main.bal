@@ -17,6 +17,9 @@
 import ballerina/ai;
 
 const string TWO_LINE_NAME = "first\nsecond";
+const string CONTROL_PATH = "./skills\r\n\tv2";
+const string BELL_NAME = "bell\u{7}";
+const string TWO_LINE_INSTRUCTIONS = "Help customers.\nBe brief.";
 
 // String literals with escapes: the metadata must hold the values the program sees, not the escaped source text.
 public isolated class EscapedSkillsAgent {
@@ -26,13 +29,15 @@ public isolated class EscapedSkillsAgent {
 
     public function init(ai:ModelProvider model) returns error? {
         self.agent = check new (
-            systemPrompt = {role: "Support Agent", instructions: "Help customers."},
+            systemPrompt = {role: "Support Agent", instructions: TWO_LINE_INSTRUCTIONS},
             model = model,
             skills = [
                 {path: "C:\\skills"},
                 {resourcePath: "support/\u{61}gent/skills"},
                 {name: "say \"hi\"", description: "Greets.", instructions: "Say hi."},
-                {name: TWO_LINE_NAME, description: "Two lines.", instructions: "Read both lines."}
+                {name: TWO_LINE_NAME, description: "Two lines.", instructions: "Read both lines."},
+                {path: CONTROL_PATH},
+                {name: BELL_NAME, description: "Rings.", instructions: "Ring once."}
             ]
         );
     }
