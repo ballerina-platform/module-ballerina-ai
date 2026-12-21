@@ -140,6 +140,35 @@ public class SkillUtilsTest {
     }
 
     @Test
+    public void testDirectoryEntryDoesNotFollowLinksOutOfTheSkill() throws IOException {
+        Path classes = tempDir.resolve("classes");
+        write(classes.resolve("resources/p/private.md"), "private");
+        Path skill = classes.resolve("resources/p/a/skills/x");
+        write(skill.resolve("SKILL.md"), "dir skill");
+        write(skill.resolve("references/rules.md"), "dir rules");
+        Path other = classes.resolve("resources/p/a/skills/y");
+        write(other.resolve("SKILL.md"), "other skill");
+        write(other.resolve("references/notes.md"), "other notes");
+        try {
+            // Both targets are in the class-path entry, but outside skill x.
+            Files.createSymbolicLink(skill.resolve("references/leak.md"), classes.resolve("resources/p/private.md"));
+            Files.createSymbolicLink(skill.resolve("references/notes.md"), other.resolve("references/notes.md"));
+            Files.createSymbolicLink(skill.resolve("references/alias.md"), skill.resolve("references/rules.md"));
+        } catch (UnsupportedOperationException | IOException e) {
+            throw new org.testng.SkipException("Symbolic links are not supported: " + e.getMessage());
+        }
+        setClassPath(classes);
+
+        Assert.assertEquals(SkillUtils.listFiles(SKILL_DIR),
+                List.of("SKILL.md", "references/alias.md", "references/rules.md"));
+        Assert.assertEquals(SkillUtils.listFiles(SKILLS_DIR), List.of("x/SKILL.md", "x/references/alias.md",
+                "x/references/rules.md", "y/SKILL.md", "y/references/notes.md"));
+        Assert.assertEquals(read(SKILL_DIR, "references/alias.md"), "dir rules");
+        Assert.assertThrows(NoSuchFileException.class, () -> SkillUtils.readFile(SKILL_DIR, "references/leak.md"));
+        Assert.assertThrows(NoSuchFileException.class, () -> SkillUtils.readFile(SKILL_DIR, "references/notes.md"));
+    }
+
+    @Test
     public void testMissingPathGivesEmptyList() throws IOException {
         Path classes = tempDir.resolve("classes");
         write(classes.resolve("resources/p/a/skills/x/SKILL.md"), "dir skill");

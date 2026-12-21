@@ -188,10 +188,12 @@ public final class SkillUtils {
                 }
             }
             Path root = entry.toRealPath();
-            if (directoryFile(root, skillMd) == null) {
+            // The skill's own directory bounds what a link in it can name, as for a local skill.
+            Path skill = realPath(resolve(root, dirSegments));
+            if (skill == null || !skill.startsWith(root) || directoryFile(skill, root, skillMd) == null) {
                 continue;
             }
-            Path path = directoryFile(root, file);
+            Path path = directoryFile(skill, root, file);
             if (path == null) {
                 throw new NoSuchFileException(entryName(file));
             }
@@ -344,7 +346,8 @@ public final class SkillUtils {
 
     /**
      * Lists the files under a directory of a directory class-path entry. Symbolic links are not followed out of the
-     * entry: a linked directory is not walked, and a linked file is listed only if its real path is under the entry.
+     * skill they are in: a linked directory is not walked, and a linked file is listed only if its real path is under
+     * the skill's directory, which {@link #readFile} reads it from.
      */
     private static List<String> listDirectory(Path entry, List<String> dirSegments) throws IOException {
         Path root = entry.toRealPath();
@@ -353,9 +356,14 @@ public final class SkillUtils {
             // A linked directory is not listed, even if it stays under the entry: Files.walk wouldn't descend it.
             return List.of();
         }
+        Path realDir = dir.toRealPath();
+        boolean singleSkill = Files.exists(dir.resolve(SKILL_FILE_NAME), LinkOption.NOFOLLOW_LINKS);
         TreeSet<String> files = new TreeSet<>();
         try (Stream<Path> paths = Files.walk(dir)) {
-            paths.filter(path -> isFileUnder(root, path)).forEach(path -> {
+            paths.filter(path -> {
+                Path boundary = singleSkill ? realDir : skillOf(dir, realDir, path);
+                return boundary != null && isFileUnder(boundary, path);
+            }).forEach(path -> {
                 Path relative = dir.relativize(path);
                 StringJoiner name = new StringJoiner("/");
                 relative.forEach(segment -> name.add(segment.toString()));
@@ -366,12 +374,25 @@ public final class SkillUtils {
     }
 
     /**
-     * Returns the real path of the file a path names in a directory class-path entry, or {@code null} if there is no
-     * such regular file, or its real path is not under the entry.
+     * In a directory of skills, the real path of the skill directory a file is in: the immediate sub-directory that
+     * holds it. A file directly in the directory of skills, which belongs to no skill, is bounded by that directory.
      */
-    private static Path directoryFile(Path root, List<String> segments) {
+    private static Path skillOf(Path dir, Path realDir, Path path) {
+        Path relative = dir.relativize(path);
+        if (relative.getNameCount() == 0 || relative.toString().isEmpty()) {
+            return realDir;
+        }
+        Path first = dir.resolve(relative.getName(0));
+        return Files.isDirectory(first, LinkOption.NOFOLLOW_LINKS) ? realPath(first) : realDir;
+    }
+
+    /**
+     * Returns the real path of the file a path names in a directory class-path entry, or {@code null} if there is no
+     * such regular file, or its real path is not under {@code boundary}: the real path of the skill's directory.
+     */
+    private static Path directoryFile(Path boundary, Path root, List<String> segments) {
         Path path = resolve(root, segments);
-        return isFileUnder(root, path) ? realPath(path) : null;
+        return isFileUnder(boundary, path) ? realPath(path) : null;
     }
 
     private static Path realPath(Path path) {
@@ -383,12 +404,12 @@ public final class SkillUtils {
     }
 
     /**
-     * Returns whether a path names a regular file whose real path, with every symbolic link resolved, is under the
-     * real path of a directory class-path entry.
+     * Returns whether a path names a regular file whose real path, with every symbolic link resolved, is under
+     * {@code boundary}, a real path.
      */
-    private static boolean isFileUnder(Path root, Path path) {
+    private static boolean isFileUnder(Path boundary, Path path) {
         Path real = realPath(path);
-        return real != null && real.startsWith(root) && Files.isRegularFile(real);
+        return real != null && real.startsWith(boundary) && Files.isRegularFile(real);
     }
 
     private static Path resolve(Path root, List<String> segments) {
