@@ -4,9 +4,17 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ## [Unreleased]
 
+
+## [1.19.0] - 2026-12-21
+
+### Added
+- [Add Agent Skills Support to AI Agents](https://github.com/wso2/product-integrator/issues/2758)
+
+
+## [1.18.0] - 2026-11-30
+
 ### Added
 - [Add `A2aToolKit` to expose a remote A2A agent as a single tool for an agent](https://github.com/ballerina-platform/ballerina-library/issues/9912)
-- [Add Agent Skills Support to AI Agents](https://github.com/wso2/product-integrator/issues/2758)
 
 ### Fixed
 - [Fix `ShortTermMemory` Trimming Separating Tool Results from Their Tool Calls](https://github.com/ballerina-platform/ballerina-library/issues/9723)
