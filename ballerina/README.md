@@ -17,8 +17,8 @@ Each model provider exposes four main high-level APIs:
 
 - **`chat`** – Used for multi-turn conversational interactions.
 - **`generate`** – Used for single-turn text generation with structured output generation.
-- **`chatAsStream`** – The streaming counterpart of `chat`, which yields the response as incremental chunks.
-- **`generateAsStream`** – The streaming counterpart of `generate`, which yields the generated answer as text fragments.
+- **`chatAsStream`** – The streaming form of `chat`, which takes the same arguments and yields the response as incremental chunks.
+- **`generateAsStream`** – Streams the answer to a prompt as text fragments. Unlike `generate`, it has no type parameter and produces text only; use `generate` for structured output.
 
 Ballerina offers several model providers available on [Ballerina Central](https://central.ballerina.io/search?q=model+provider&sort=relevance%2CDESC&page=1&m=packages).
 You can also implement your own custom provider if required.
@@ -104,7 +104,7 @@ public function main(string subject) returns error? {
 
 ### 1.4 Streaming Responses with `chatAsStream` and `generateAsStream`
 
-Both `chat` and `generate` wait for the model to finish before returning. Their streaming counterparts — `chatAsStream` and `generateAsStream` — return a stream instead, so the response can be processed as soon as the first tokens arrive. This is useful for interactive applications, where displaying the answer progressively reduces the perceived latency.
+Both `chat` and `generate` wait for the model to finish before returning. `chatAsStream` and `generateAsStream` return a stream instead, so the response can be processed as soon as the first tokens arrive. `chatAsStream` is the streaming form of `chat`: it takes the same arguments, and its chunks together make up the same assistant message. `generateAsStream` streams the answer to a prompt as text only: it has no type parameter, so a typed or structured result still needs `generate`. This is useful for interactive applications, where displaying the answer progressively reduces the perceived latency.
 
 #### 1.4.1 Streaming Text with `generateAsStream`
 
