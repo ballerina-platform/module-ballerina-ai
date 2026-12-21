@@ -367,7 +367,10 @@ public final class SkillUtils {
                 Path relative = dir.relativize(path);
                 StringJoiner name = new StringJoiner("/");
                 relative.forEach(segment -> name.add(segment.toString()));
-                files.add(name.toString());
+                // A name the reader refuses, such as one with ':' or a backslash, is not listed, as in a jar.
+                if (isSafeName(name.toString())) {
+                    files.add(name.toString());
+                }
             });
         }
         return new ArrayList<>(files);

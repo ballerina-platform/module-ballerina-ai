@@ -189,6 +189,23 @@ public class SkillUtilsTest {
         Assert.assertEquals(SkillUtils.listFiles(SKILL_DIR), List.of("SKILL.md"));
     }
 
+    @Test
+    public void testListingSkipsUnsafeDirectoryFileNames() throws IOException {
+        Path skill = tempDir.resolve("classes/resources/p/a/skills/x");
+        write(skill.resolve("SKILL.md"), "dir skill");
+        write(skill.resolve("references/rules.md"), "dir rules");
+        try {
+            write(skill.resolve("references/api:v2.md"), "colon");
+            write(skill.resolve("references/a\\b.md"), "backslash");
+        } catch (IOException | java.nio.file.InvalidPathException e) {
+            throw new org.testng.SkipException("The file system does not allow these names: " + e.getMessage());
+        }
+        setClassPath(tempDir.resolve("classes"));
+
+        // Every listed name can be read: the reader refuses ':' and backslashes.
+        Assert.assertEquals(SkillUtils.listFiles(SKILL_DIR), List.of("SKILL.md", "references/rules.md"));
+    }
+
     @Test(dataProvider = "hostilePaths")
     public void testHostileRelativePathIsRefused(String relativePath) throws IOException {
         Path classes = tempDir.resolve("classes");
