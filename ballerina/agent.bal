@@ -370,8 +370,8 @@ public isolated distinct class Agent {
     }
 
     # Streaming counterpart of `selectNextTools`: starts the LLM call that decides the next
-    # tool/step(s) and returns its chunk stream. Structured output is not supported when streaming,
-    # so the structured-output tool is never offered here.
+    # tool/step(s) and returns its chunk stream. A streamed run has no response schema (structured output
+    # is not supported when streaming), so the structured-output tool is not offered.
     #
     # + progress - Execution progress with the current query and execution history
     # + sessionId - The ID associated with the agent memory
@@ -582,6 +582,7 @@ public isolated distinct class Agent {
         }
         stream<AgentEvent, Error?> events;
         if prepared is PreparedExecution {
+            prepared.agentLoop.markStreamed();
             events = new (new AgentEventIterator(self, prepared));
         } else {
             // A previous run on this session is still awaiting a human decision; surface that
@@ -662,7 +663,7 @@ public isolated distinct class Agent {
             if schema is Error {
                 SpanOpener openErrorSpan = invokeAgentSpanOpener(self.systemPrompt.role, self.uniqueId, sessionId,
                         queryString);
-                openErrorSpan().close(schema);
+                openErrorSpan(true).close(schema);
                 return schema;
             }
             responseSchema = schema;
@@ -670,7 +671,7 @@ public isolated distinct class Agent {
         }
         SpanOpener openSpan = invokeAgentSpanOpener(self.systemPrompt.role, self.uniqueId, sessionId, queryString,
                 systemPrompt);
-        observe:InvokeAgentSpan? span = deferSpan ? () : openSpan();
+        observe:InvokeAgentSpan? span = deferSpan ? () : openSpan(true);
         string|Prompt queryValue = query is Prompt ? query : query.toString();
         Credential? & readonly agentCredential = self.agentCredential;
         string? agentId = agentCredential is Credential ? agentCredential.id : ();
@@ -769,13 +770,13 @@ public isolated distinct class Agent {
         // same batch), so claiming here composes correctly with that existing flow.
         PendingApproval?|Error pendingApprovalResult = self.checkpointer.takeCheckpoint(sessionId);
         if pendingApprovalResult is Error {
-            openRejectedSpan().close(pendingApprovalResult);
+            openRejectedSpan(true).close(pendingApprovalResult);
             return pendingApprovalResult;
         }
         if pendingApprovalResult is () {
             ApprovalNotFoundError notFound =
                 error ApprovalNotFoundError("No pending approval found for session '" + sessionId + "'.");
-            openRejectedSpan().close(notFound);
+            openRejectedSpan(true).close(notFound);
             return notFound;
         }
         PendingApproval pendingApproval = pendingApprovalResult;
@@ -789,7 +790,7 @@ public isolated distinct class Agent {
                 error Error("The pending approval for session '" + sessionId + "' has a corrupted history " +
                     "snapshot and cannot be resumed. This should never happen with the built-in " +
                     "`ShortTermMemory`; check any custom `ShortTermMemoryStore` implementation in use.");
-            openRejectedSpan().close(corrupted);
+            openRejectedSpan(true).close(corrupted);
             return corrupted;
         }
 
@@ -802,7 +803,7 @@ public isolated distinct class Agent {
             UnknownApprovalIdError unknown = error UnknownApprovalIdError(
                     string `The following ids are not currently pending for session '${sessionId}': ` +
                         unknownIds.toString(), restoreErr);
-            openRejectedSpan().close(unknown);
+            openRejectedSpan(true).close(unknown);
             return unknown;
         }
 
@@ -827,14 +828,14 @@ public isolated distinct class Agent {
         if td !is typedesc<string|Trace> && td is typedesc<anydata> {
             ResponseSchema|Error schema = getResponseSchemaForType(td);
             if schema is Error {
-                openRejectedSpan().close(schema);
+                openRejectedSpan(true).close(schema);
                 return schema;
             }
             responseSchema = schema;
         }
         SpanOpener openSpan = invokeAgentSpanOpener(self.systemPrompt.role, self.uniqueId, sessionId, spanInput,
                 resolvedDecisions = resolvedDecisions.cloneReadOnly());
-        observe:InvokeAgentSpan? span = deferSpan ? () : openSpan();
+        observe:InvokeAgentSpan? span = deferSpan ? () : openSpan(true);
         AgentLoop agentLoop = newResumeLoop(self, pendingApproval, decisions, self.maxIter,
             self.verbose, agentId, sessionId, context, responseSchema);
         return {

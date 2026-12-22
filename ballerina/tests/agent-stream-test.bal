@@ -15,6 +15,7 @@
 // under the License.
 
 import ballerina/jballerina.java;
+import ballerina/lang.runtime;
 import ballerina/test;
 
 isolated function getWeatherMock(string city) returns string => string `31C and sunny in ${city}`;
@@ -916,4 +917,184 @@ function testClosingAnUnreadResumeKeepsAnotherRunsPendingApproval() returns erro
 
     string answer = check agent.run(singleResume(pausedB, {outcome: APPROVE}), sessionId);
     test:assertTrue(answer.includes("Refunded 50.0 for ORD-1"), answer);
+}
+
+// Streams a scripted response per model call: `turns[n]` for the n-th call, counted by the assistant turns already in
+// the history. `chat` answers with the same turn assembled, for comparing with a non-streamed run.
+public isolated client class ScriptedStreamMockLLM {
+    *ModelProvider;
+    private final readonly & ChatMessageChunk[][] turns;
+    private final decimal holdSeconds;
+
+    isolated function init(ChatMessageChunk[][] turns, decimal holdSeconds = 0) {
+        self.turns = turns.cloneReadOnly();
+        self.holdSeconds = holdSeconds;
+    }
+
+    isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns ChatAssistantMessage|Error {
+        string content = "";
+        foreach ChatMessageChunk chunk in self.turnFor(messages) {
+            content += chunk?.content ?: "";
+        }
+        return {role: ASSISTANT, content};
+    }
+
+    isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error = @java:Method {
+        'class: "io.ballerina.lib.ai.MockGenerator"
+    } external;
+
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages,
+            ChatCompletionFunctions[] tools = [], string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error {
+        return new stream<ChatMessageChunk, Error?>(new ScriptedChunks(self.turnFor(messages), self.holdSeconds));
+    }
+
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        return error Error("generateAsStream not implemented");
+    }
+
+    private isolated function turnFor(ChatMessage[]|ChatUserMessage messages) returns readonly & ChatMessageChunk[] {
+        int assistantTurns = 0;
+        if messages is ChatMessage[] {
+            foreach ChatMessage message in messages {
+                if message is ChatAssistantMessage {
+                    assistantTurns += 1;
+                }
+            }
+        }
+        return self.turns[int:min(assistantTurns, self.turns.length() - 1)];
+    }
+}
+
+// Yields its chunks, then waits `holdSeconds` before ending, as a model stream that is slow to finish.
+class ScriptedChunks {
+    private final readonly & ChatMessageChunk[] chunks;
+    private final decimal holdSeconds;
+    private int position = 0;
+
+    isolated function init(readonly & ChatMessageChunk[] chunks, decimal holdSeconds) {
+        self.chunks = chunks;
+        self.holdSeconds = holdSeconds;
+    }
+
+    public isolated function next() returns record {|ChatMessageChunk value;|}|Error? {
+        if self.position < self.chunks.length() {
+            self.position += 1;
+            return {value: self.chunks[self.position - 1]};
+        }
+        if self.holdSeconds > 0d {
+            runtime:sleep(self.holdSeconds);
+        }
+        return ();
+    }
+
+    public isolated function close() returns Error? {
+    }
+}
+
+function scriptedAgent(ChatMessageChunk[][] turns, decimal holdSeconds = 0) returns Agent|error => new ({
+    systemPrompt: {role: "Test Agent", instructions: "Answer"},
+    model: new ScriptedStreamMockLLM(turns, holdSeconds),
+    tools: [streamWeatherTool, streamTimeTool]
+});
+
+// Reads a stream to its end, for a strand of its own.
+function readRest(stream<AgentEvent, Error?> events) returns AgentEvent[] {
+    var result = collectEvents(events);
+    return result[0];
+}
+
+// `close()` from another strand while a read is blocked on the model abandons the run: the response still in
+// progress is dropped, no completion is delivered and nothing is written to memory.
+@test:Config
+function testCloseFromAnotherStrandAbandonsTheRun() returns error? {
+    Agent agent = check scriptedAgent([[{role: ASSISTANT, content: "Partial"}, {role: ASSISTANT, finishReason: STOP}]], 1);
+    string sessionId = "stream-close-other-strand";
+    stream<AgentEvent, Error?> events = check agent.run("hi", sessionId, enableStreaming = true);
+    record {|AgentEvent value;|}|Error? first = events.next();
+    test:assertTrue(first is record {|AgentEvent value;|});
+    future<AgentEvent[]> reader = start readRest(events);
+    runtime:sleep(0.2);
+    check events.close();
+    AgentEvent[] afterClose = check wait reader;
+    foreach AgentEvent event in afterClose {
+        test:assertFalse(event is AgentCompletedEvent, "A closed run must not complete");
+    }
+    ChatMessage[] history = check agent.memory.get(sessionId);
+    test:assertEquals(history.length(), 0);
+}
+
+// An empty text-only answer is an empty answer, streamed or not.
+@test:Config
+function testEmptyAnswerIsAnEmptyAnswerWhenStreamed() returns error? {
+    Agent agent = check scriptedAgent([[{role: ASSISTANT, content: ""}, {role: ASSISTANT, finishReason: STOP}]]);
+    string answer = check agent.run("hi", "stream-empty-plain");
+    test:assertEquals(answer, "");
+    var [collected, err] = collectEvents(check agent.run("hi", "stream-empty", enableStreaming = true));
+    test:assertEquals(err, ());
+    AgentEvent last = collected[collected.length() - 1];
+    if last !is AgentCompletedEvent {
+        test:assertFail("Expected the run to complete");
+    }
+    test:assertEquals(last.answer, "");
+}
+
+// Two complete calls sent at the same index with different ids stay two calls, and empty ids or names on later
+// fragments don't overwrite the ones already received.
+@test:Config
+function testToolCallsSharingAnIndexStaySeparate() returns error? {
+    Agent agent = check scriptedAgent([
+        [
+            {role: ASSISTANT, toolCalls: [{index: 0, id: "call-a", name: "getWeather", arguments: "{\"city\":"}]},
+            {role: ASSISTANT, toolCalls: [{index: 0, id: "", name: "", arguments: "\"Colombo\"}"}]},
+            {role: ASSISTANT, toolCalls: [{index: 0, id: "call-b", name: "getTime", arguments: "{\"city\":\"Kandy\"}"}]},
+            {role: ASSISTANT, finishReason: TOOL_CALLS}
+        ],
+        [{role: ASSISTANT, content: "Done"}, {role: ASSISTANT, finishReason: STOP}]
+    ]);
+    var [collected, err] = collectEvents(check agent.run("Weather and time?", "stream-shared-index",
+        enableStreaming = true));
+    test:assertEquals(err, ());
+    ToolCallEvent[] calls = from AgentEvent event in collected where event is ToolCallEvent select event;
+    test:assertEquals(calls.length(), 2);
+    test:assertEquals([calls[0].name, calls[0].id, calls[0].arguments], ["getWeather", "call-a", {city: "Colombo"}]);
+    test:assertEquals([calls[1].name, calls[1].id, calls[1].arguments], ["getTime", "call-b", {city: "Kandy"}]);
+}
+
+// Tool calls that stopped for a provider-specific reason may have incomplete arguments, so they aren't run.
+@test:Config
+function testToolCallsStoppedForAnOtherReasonAreNotRun() returns error? {
+    Agent agent = check scriptedAgent([[
+        {role: ASSISTANT, toolCalls: [{index: 0, id: "call-a", name: "getWeather"}]},
+        {role: ASSISTANT, finishReason: OTHER}
+    ]]);
+    var [collected, err] = collectEvents(check agent.run("Weather?", "stream-other", enableStreaming = true));
+    test:assertTrue(err is Error, "Expected the run to fail");
+    foreach AgentEvent event in collected {
+        test:assertFalse(event is ToolResultEvent, "The tool must not run");
+    }
+}
+
+// A model stopped by its content filter ends the stream with an error, not an answer.
+@test:Config
+function testContentFilteredAnswerIsNotReportedAsComplete() returns error? {
+    Agent agent = check scriptedAgent([[{role: ASSISTANT, content: "I can"}, {role: ASSISTANT, finishReason: CONTENT_FILTER}]]);
+    var [collected, err] = collectEvents(check agent.run("hi", "stream-filtered", enableStreaming = true));
+    test:assertTrue(err is Error, "Expected the run to fail");
+    foreach AgentEvent event in collected {
+        test:assertFalse(event is AgentCompletedEvent);
+    }
+}
+
+// A chunk's reasoning is emitted before its text.
+@test:Config
+function testReasoningComesBeforeContent() returns error? {
+    Agent agent = check scriptedAgent([[
+        {role: ASSISTANT, reasoning: "Thinking.", content: "Hi"},
+        {role: ASSISTANT, finishReason: STOP}
+    ]]);
+    var [collected, err] = collectEvents(check agent.run("hi", "stream-reasoning", enableStreaming = true));
+    test:assertEquals(err, ());
+    test:assertTrue(collected[0] is ReasoningDeltaEvent);
+    test:assertTrue(collected[1] is ContentDeltaEvent);
 }

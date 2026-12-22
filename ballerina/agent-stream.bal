@@ -140,6 +140,9 @@ class AgentEventIterator {
     # Set when the final answer was streamed as content deltas, rather than produced otherwise
     private boolean answerStreamed = false;
     private boolean done = false;
+    # Set by `close`, which can run on another strand while `next` is blocked reading the model or running tools.
+    # Read and set under `lock`; every step checks it after each blocking call, so a closed run is dropped there.
+    private boolean closed = false;
     private Error? terminalError = ();
     # A claimed pending approval that `close` has yet to restore; kept until a restore succeeds, so `close` can retry
     private PendingApproval? approvalToRestore = ();
@@ -166,10 +169,15 @@ class AgentEventIterator {
                 // model and tool spans of the run, and closing it restores this strand's own current span.
                 _ = openedSpan(self.execution);
                 self.started = true;
+                self.execution.agentLoop.markStarted();
             }
             // A custom model provider or tool may panic. The eager path turns a panic into an error at the
             // `Agent.run` boundary, but a streamed run executes after that call has returned, so trap it here.
             error? panicked = trap self.step();
+            if self.isClosed() {
+                // Closed while this step was blocked: whatever it produced is dropped.
+                return ();
+            }
             if panicked is error {
                 self.failWith(panicked);
             }
@@ -181,7 +189,11 @@ class AgentEventIterator {
         FunctionCall[]? toolCalls = self.pendingToolCalls;
         if toolCalls is FunctionCall[] {
             self.pendingToolCalls = ();
-            self.handleIterationResult(self.execution.agentLoop.executor.act(toolCalls));
+            IterationResult result = self.execution.agentLoop.executor.act(toolCalls);
+            if self.isClosed() {
+                return;
+            }
+            self.handleIterationResult(result);
             return;
         }
         stream<ChatMessageChunk, Error?>? chunks = self.chunks;
@@ -197,6 +209,9 @@ class AgentEventIterator {
     #
     # + panicked - The error the panic carried
     private isolated function failWith(error panicked) {
+        if self.isClosed() {
+            return;
+        }
         self.done = true;
         self.pendingEvents = [];
         self.pendingToolCalls = ();
@@ -226,13 +241,23 @@ class AgentEventIterator {
     # + return - An error if restoring the claimed pending approval or closing the model's stream fails
     public isolated function close() returns Error? {
         Error? closeErr = ();
-        if !self.done {
+        boolean wasClosed;
+        lock {
+            wasClosed = self.closed;
+            self.closed = true;
+        }
+        boolean closeSpan = false;
+        if !wasClosed && !self.done {
             self.done = true;
             self.pendingEvents = [];
             self.pendingToolCalls = ();
             stream<ChatMessageChunk, Error?>? chunks = self.chunks;
             self.chunks = ();
-            closeErr = chunks is () ? () : chunks.close();
+            if chunks !is () {
+                // A custom provider's stream may panic on close; the run is abandoned either way.
+                Error?|error result = trap chunks.close();
+                closeErr = result is Error ? result : result is error ? error Error("Failed to close the model's stream", result) : ();
+            }
             PendingApproval? claimedApproval = self.execution.claimedApproval;
             if claimedApproval is PendingApproval && !self.started {
                 self.approvalToRestore = claimedApproval;
@@ -241,18 +266,29 @@ class AgentEventIterator {
                     executionId = self.execution.executionId,
                     sessionId = self.execution.sessionId
             );
-            // A stream closed before it was read still records the call, as a span opened and closed here.
-            openedSpan(self.execution).close();
+            closeSpan = true;
         }
+        Error? restoreErr = ();
         PendingApproval? approvalToRestore = self.approvalToRestore;
         if approvalToRestore is PendingApproval {
-            Error? restoreErr = self.agent.restoreClaimedApproval(approvalToRestore, self.execution.sessionId);
-            if restoreErr is Error {
-                return restoreErr;
+            restoreErr = self.agent.restoreClaimedApproval(approvalToRestore, self.execution.sessionId);
+            if restoreErr is () {
+                self.approvalToRestore = ();
             }
-            self.approvalToRestore = ();
         }
-        return closeErr;
+        if closeSpan {
+            // A stream closed before it was read still records the call, as a span opened and closed here. A resume
+            // that was never read applied no decisions, so its span doesn't record them, and the span carries a
+            // failed restore.
+            openedSpan(self.execution, recordDecisions = self.started).close(restoreErr);
+        }
+        return restoreErr ?: closeErr;
+    }
+
+    private isolated function isClosed() returns boolean {
+        lock {
+            return self.closed;
+        }
     }
 
     # Starts the next step of the loop: a pending resume step, the next reasoning-action cycle, or
@@ -286,6 +322,10 @@ class AgentEventIterator {
     # + chunks - The model's chunk stream for the current reasoning-action cycle
     private isolated function consumeChunk(stream<ChatMessageChunk, Error?> chunks) {
         record {|ChatMessageChunk value;|}|Error? next = chunks.next();
+        if self.isClosed() {
+            // `close` closed the model's stream while this read was blocked on it.
+            return;
+        }
         if next is record {|ChatMessageChunk value;|} {
             ChatMessageChunk chunk = next.value;
             self.accumulator.add(chunk);
@@ -362,6 +402,10 @@ class AgentEventIterator {
 
     # Concludes the loop and emits its terminal event, or records the error that ends the stream.
     private isolated function finish() {
+        if self.isClosed() {
+            // A closed run is abandoned: it doesn't write memory, and `close` already closed its span.
+            return;
+        }
         self.done = true;
         AgentLoop agentLoop = self.execution.agentLoop;
         ExecutionTrace executionTrace = agentLoop.finish();
@@ -386,7 +430,7 @@ class AgentEventIterator {
 }
 
 # Opens the `InvokeAgentSpan` of one call of `Agent.run`.
-type SpanOpener isolated function () returns observe:InvokeAgentSpan;
+type SpanOpener isolated function (boolean recordDecisions) returns observe:InvokeAgentSpan;
 
 # Returns a `SpanOpener` for an `InvokeAgentSpan` with the given details.
 #
@@ -400,7 +444,7 @@ type SpanOpener isolated function () returns observe:InvokeAgentSpan;
 # + return - A function that opens the span
 isolated function invokeAgentSpanOpener(string agentName, string agentId, string sessionId, string input,
         string? systemInstruction = (), json & readonly resolvedDecisions = ()) returns SpanOpener {
-    return isolated function() returns observe:InvokeAgentSpan {
+    return isolated function(boolean recordDecisions) returns observe:InvokeAgentSpan {
         observe:InvokeAgentSpan span = observe:createInvokeAgentSpan(agentName);
         span.addId(agentId);
         span.addSessionId(sessionId);
@@ -409,7 +453,7 @@ isolated function invokeAgentSpanOpener(string agentName, string agentId, string
         if instruction is string {
             span.addSystemInstruction(instruction);
         }
-        if resolvedDecisions !is () {
+        if recordDecisions && resolvedDecisions !is () {
             observe:ResolveHumanApprovalSpan resolveSpan = observe:createResolveHumanApprovalSpan(sessionId);
             resolveSpan.addDecisions(resolvedDecisions);
             resolveSpan.close();
@@ -421,14 +465,15 @@ isolated function invokeAgentSpanOpener(string agentName, string agentId, string
 # Returns the observability span of a prepared execution, opening it first if it is not open yet.
 #
 # + execution - The prepared execution
+# + recordDecisions - Whether a resume's span records the decisions it applies; `false` for a resume that never ran
 # + return - The execution's span
-isolated function openedSpan(PreparedExecution execution) returns observe:InvokeAgentSpan {
+isolated function openedSpan(PreparedExecution execution, boolean recordDecisions = true) returns observe:InvokeAgentSpan {
     observe:InvokeAgentSpan? span = execution.span;
     if span is observe:InvokeAgentSpan {
         return span;
     }
     SpanOpener openSpan = execution.openSpan;
-    observe:InvokeAgentSpan opened = openSpan();
+    observe:InvokeAgentSpan opened = openSpan(recordDecisions);
     execution.span = opened;
     return opened;
 }
@@ -484,6 +529,8 @@ class AgentTextIterator {
 type ToolCallFragments record {|
     # Index correlating the fragments of this tool call
     int index;
+    # The order in which the call was first seen, for calls that share an index
+    int 'order = 0;
     # Identifier of the tool call
     string? id = ();
     # Name of the function to call
@@ -498,6 +545,8 @@ type ToolCallFragments record {|
 class ChatMessageChunkAccumulator {
     private string content = "";
     private map<ToolCallFragments> toolCalls = {};
+    # The key of the call currently being assembled at each `index`; a new call at the same index gets a new key
+    private map<string> keyByIndex = {};
     private FinishReason? finishReason = ();
 
     isolated function add(ChatMessageChunk chunk) {
@@ -508,13 +557,25 @@ class ChatMessageChunkAccumulator {
         ToolCallChunk[]? toolCallChunks = chunk.toolCalls;
         if toolCallChunks is ToolCallChunk[] {
             foreach ToolCallChunk fragment in toolCallChunks {
-                string key = fragment.index.toString();
-                ToolCallFragments toolCall = self.toolCalls[key] ?: {index: fragment.index};
                 string? id = fragment?.id;
+                string? name = fragment?.name;
+                // Empty values carry nothing; a provider that repeats the fields may send them empty.
+                id = id == "" ? () : id;
+                name = name == "" ? () : name;
+                string indexKey = fragment.index.toString();
+                string key = self.keyByIndex[indexKey] ?: indexKey;
+                ToolCallFragments? current = self.toolCalls[key];
+                string? currentId = current is ToolCallFragments ? current.id : ();
+                if id is string && currentId is string && id != currentId {
+                    // A different call at the same index: some providers send each complete call with index 0.
+                    key = string `${indexKey}:${self.toolCalls.length()}`;
+                    current = ();
+                }
+                self.keyByIndex[indexKey] = key;
+                ToolCallFragments toolCall = current ?: {index: fragment.index, 'order: self.toolCalls.length()};
                 if id is string {
                     toolCall.id = id;
                 }
-                string? name = fragment?.name;
                 if name is string {
                     toolCall.name = name;
                 }
@@ -533,11 +594,16 @@ class ChatMessageChunkAccumulator {
 
     isolated function toAssistantMessage() returns ChatAssistantMessage|Error {
         ToolCallFragments[] fragments = from ToolCallFragments toolCall in self.toolCalls
-            order by toolCall.index ascending
+            order by toolCall.index ascending, toolCall.'order ascending
             select toolCall;
         if fragments.length() > 0 && self.finishReason == LENGTH {
             return error LlmInvalidGenerationError(
                 "The model's response was truncated before its tool calls were complete.");
+        }
+        if fragments.length() > 0 && self.finishReason == OTHER {
+            // Stopped for a provider-specific reason: the calls' arguments may be incomplete, so they aren't run.
+            return error LlmInvalidGenerationError(
+                "The model stopped for a provider-specific reason before its tool calls were complete.");
         }
         // An answer cut off by the token limit or stopped by the content filter is not a final answer, as with
         // `generateAsStream`: it is not reported as complete or written to memory.
@@ -556,9 +622,10 @@ class ChatMessageChunkAccumulator {
             }
             calls.push(call);
         }
+        // Without tool calls the text is the answer, even when empty, as on the non-streaming path.
         return {
             role: ASSISTANT,
-            content: self.content.length() > 0 ? self.content : (),
+            content: calls.length() == 0 || self.content.length() > 0 ? self.content : (),
             toolCalls: calls.length() > 0 ? calls : ()
         };
     }

@@ -938,6 +938,8 @@ class AgentLoop {
     private final string pauseLogMessage;
 
     private time:Utc startTime = time:utcNow();
+    # Whether the loop is driven by a stream, which runs the pending-approval check again before it pauses
+    private boolean streamed = false;
     private Iteration[] iterations = [];
     private (ExecutionResult|ExecutionError|Error)[] steps = [];
     private string? content = ();
@@ -962,6 +964,16 @@ class AgentLoop {
     # + priorToolCalls - Tool calls accumulated in this logical run prior to this call
     # + originalStartTime - The logical run's true start time, persisted into any newly-paused `PendingApproval`
     # + pauseLogMessage - Message logged when execution pauses for human approval mid-loop
+    # Marks the loop as driven by a stream.
+    isolated function markStreamed() {
+        self.streamed = true;
+    }
+
+    # Starts the clock of the first iteration when a streamed run is first read, rather than when it was prepared.
+    isolated function markStarted() {
+        self.startTime = time:utcNow();
+    }
+
     isolated function init(Agent agent, Executor executor, ChatMessage[] history, int historyPrefixLength,
             boolean verbose, string? agentId, string executionId, string sessionId, int iter,
             Iteration[] priorIterations, FunctionCall[] priorToolCalls, time:Utc originalStartTime,
@@ -1079,8 +1091,9 @@ class AgentLoop {
             };
             // The pending-approval guard runs when `Agent.run` is called, but a streamed run pauses only as its
             // stream is read. Another run on the session may have paused in between, so check again rather than
-            // replace that run's pending approval with this one.
-            PendingApproval?|Error existing = self.agent.checkpointer.getCheckpoint(sessionId);
+            // replace that run's pending approval with this one. A non-streamed run pauses within the call, so it
+            // doesn't need the extra read.
+            PendingApproval?|Error existing = self.streamed ? self.agent.checkpointer.getCheckpoint(sessionId) : ();
             if existing is Error {
                 log:printError("Failed to check for another pending approval before pausing", existing,
                     executionId = executionId, sessionId = sessionId);

@@ -1537,7 +1537,12 @@ A run ends with exactly one terminal event. In the text stream, a pause for huma
   current span until the run ends, so the model and tool spans of the run are nested under it. Spans the caller
   starts after `run` returns and before the first read are not.
 - A model response cut off by the token limit or stopped by the content filter ends the stream with an
-  `ai:LlmInvalidGenerationError` instead of being reported as the final answer.
+  `ai:LlmInvalidGenerationError` instead of being reported as the final answer. So does a response with tool calls
+  that stopped for a provider-specific reason (`ai:OTHER`), since its tool arguments may be incomplete. A text-only
+  response that ends with `ai:OTHER`, or without a finish reason, is taken as the answer. An empty text-only response
+  is an empty answer, as with a non-streamed run.
+- `close()` may be called from another strand while the stream is being read. The run is then abandoned at its next
+  step: a model response or tool batch still in progress is dropped, and the turn is not written to memory.
 - A panic in the model provider or a tool while the stream is read ends the stream with an `ai:Error`.
 - Read one streamed run on a session at a time. The check for a pending approval on the session happens when `run`
   is called, so two streams on one session can both be open. If both reach a pause, the one that pauses later ends
