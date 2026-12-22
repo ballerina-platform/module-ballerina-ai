@@ -162,6 +162,8 @@ public isolated function getCurrentAiSpan() returns AiSpan? {
 isolated class BaseSpanImp {
     *AiSpan;
     private final int|error spanId;
+    // The key of the span's entry in `aiSpans`: the id of the current span right after this one started.
+    private final string registryKey;
 
     # Initializes a new AI span with the given name.
     # Creates a new tracing span for the specified operation name.  
@@ -175,6 +177,7 @@ isolated class BaseSpanImp {
 
         int|error spanId = observe:startSpan(name);
         self.spanId = spanId;
+        self.registryKey = getUniqueIdOfCurrentSpan();
         if spanId is error {
             log:printError("failed to start span", 'error = spanId);
             return;
@@ -205,7 +208,7 @@ isolated class BaseSpanImp {
     }
 
     # Closes the AI span and marks it with a success or error status.
-    # Removes the span from the current context and records its completion.
+    # Removes the span from the AI span registry and records its completion.
     # If an error is provided, the span is marked as failed; otherwise, it is marked as successful.
     #
     # + err - Optional error indicating the failure cause
@@ -220,8 +223,9 @@ isolated class BaseSpanImp {
             return;
         }
 
-        // Remove the span while it is still the current span, so its registry entry is keyed as it was recorded.
-        removeCurrentAiSpan();
+        // Remove the entry by the key it was recorded under. The current span can differ by now, for
+        // example when a streamed response's span is closed after the call that opened it returned.
+        removeAiSpan(self.registryKey);
         finishSpan(spanId, err);
     }
 }
@@ -233,14 +237,13 @@ isolated function getUniqueIdOfCurrentSpan() returns string {
     return string `${ctx.hasKey("spanId") ? ctx.get("spanId") : ROOT}:${ctx.hasKey("traceId") ? ctx.get("traceId") : ROOT}`;
 }
 
-isolated function removeCurrentAiSpan() {
+isolated function removeAiSpan(string registryKey) {
     if !observe:isTracingEnabled() {
         return;
     }
     lock {
-        string uniqueSpanId = getUniqueIdOfCurrentSpan();
-        if aiSpans.hasKey(uniqueSpanId) {
-            _ = aiSpans.remove(uniqueSpanId);
+        if aiSpans.hasKey(registryKey) {
+            _ = aiSpans.remove(registryKey);
         }
     }
 }

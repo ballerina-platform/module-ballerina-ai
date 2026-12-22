@@ -28,6 +28,7 @@ The conforming implementation of the specification is released and included in t
         * 2.4.2. [Structured output](#242-structured-output)
         * 2.4.3. [Generator configuration](#243-generator-configuration)
     * 2.5. [Default WSO2 model provider](#25-default-wso2-model-provider)
+    * 2.6. [Streaming](#26-streaming)
 3. [Embedding providers](#3-embedding-providers)
     * 3.1. [EmbeddingProvider](#31-embeddingprovider)
     * 3.2. [Default WSO2 embedding provider](#32-default-wso2-embedding-provider)
@@ -120,16 +121,21 @@ in by providing an implementation. Provider-specific implementations are distrib
 such as `ballerinax/ai.openai` and `ballerinax/ai.anthropic`. The library itself ships one implementation, the
 `ai:Wso2ModelProvider` (see [Section 2.5](#25-default-wso2-model-provider)).
 
-A model provider is a distinct isolated client object that exposes two remote methods:
+A model provider is a distinct isolated client object that exposes four remote methods:
 
 * `chat`: a multi-turn conversational call that supports function calling (tools).
+* `chatAsStream`: the streaming form of `chat`, which returns the response as a stream of chunks (see [Section 2.6](#26-streaming)).
 * `generate`: a single-turn call that maps the LLM response to a Ballerina type (structured output).
+* `generateAsStream`: a single-turn call that streams the answer as text fragments (see [Section 2.6](#26-streaming)).
 
 ```ballerina
 public type ModelProvider distinct isolated client object {
     isolated remote function chat(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [], string? stop = ())
         returns ChatAssistantMessage|Error;
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error;
     isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error;
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error;
 };
 ```
 
@@ -150,9 +156,24 @@ public isolated client class MyModelProvider {
         return {role: ai:ASSISTANT, content: "..."};
     }
 
+    isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools = [], string? stop = ())
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        // Call the LLM's streaming API and map each event it sends to an `ai:ChatMessageChunk`.
+        ai:ChatMessageChunk[] chunks = [{role: ai:ASSISTANT, content: "...", finishReason: ai:STOP}];
+        return chunks.toStream();
+    }
+
     isolated remote function generate(ai:Prompt prompt, typedesc<anydata> td = <>) returns td|ai:Error = @java:Method {
         'class: "org.example.provider.Generator"
     } external;
+
+    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        // Call the LLM's streaming API with the prompt, map its events to chunks as `chatAsStream` does,
+        // and keep only the answer text.
+        ai:ChatMessageChunk[] chunks = [{role: ai:ASSISTANT, content: "...", finishReason: ai:STOP}];
+        return ai:toTextStream(chunks.toStream());
+    }
 }
 ```
 
@@ -426,6 +447,76 @@ public isolated function getDefaultModelProvider() returns Wso2ModelProvider|Err
 ```ballerina
 final ai:ModelProvider model = check ai:getDefaultModelProvider();
 ```
+
+### 2.6. Streaming
+
+`chatAsStream` and `generateAsStream` return the response as it is generated instead of waiting for the whole of it.
+Both return an `ai:Error` when the request fails before the stream opens.
+
+`chatAsStream` takes the same arguments as `chat` and returns a stream of `ChatMessageChunk` values, one per model event
+that carries something for the caller. Joining the chunks of a stream gives the same `ChatAssistantMessage` that `chat`
+returns.
+
+```ballerina
+public type ChatMessageChunk record {|
+    string id?;
+    ASSISTANT role;
+    string content?;
+    string reasoning?;
+    ToolCallChunk[] toolCalls?;
+    FinishReason finishReason?;
+|};
+
+public type ToolCallChunk record {|
+    int index;
+    string id?;
+    string name?;
+    string arguments?;
+|};
+
+public enum FinishReason {
+    STOP = "stop",
+    LENGTH = "length",
+    TOOL_CALLS = "tool_calls",
+    CONTENT_FILTER = "content_filter",
+    OTHER = "other"
+}
+```
+
+A field that a chunk doesn't carry is absent rather than `()`.
+
+* `id` identifies the response and is the same on every chunk of one response.
+* `content` and `reasoning` are fragments of the answer text and of the model's reasoning, where the provider supports
+  it.
+* `toolCalls` holds tool-call fragments. The fragments of one call share an `index`, which keeps parallel calls apart.
+  The call's `id` and `name` are sent on its first fragment, and its JSON `arguments` are split across fragments in
+  order.
+* `finishReason` is set on the final chunk. A provider maps its own reasons onto the `FinishReason` members, and maps a
+  reason with no matching member to `OTHER`, so the final chunk always reaches the caller.
+
+`generateAsStream` streams the answer to a prompt as text fragments. It produces text only: a structured type has no
+valid intermediate value, so structured output uses `generate`. When the model stops because of its token limit
+(`LENGTH`) or its content filter (`CONTENT_FILTER`), the stream MUST end with an `ai:LlmInvalidGenerationError` after
+the text received up to that point, so that an incomplete answer is never taken as complete.
+
+A provider can implement `generateAsStream` with `toTextStream`, which turns the chunk stream of a response into its
+text fragments and applies these rules:
+
+```ballerina
+public isolated function toTextStream(stream<ChatMessageChunk, Error?> chunks) returns stream<string, Error?>;
+```
+
+A provider MUST follow these rules for both streams:
+
+* A stream that ends before the model signals that the response is complete MUST end with an `ai:LlmConnectionError`,
+  so that a cut-off answer is never taken as complete.
+* An error the model reports during the stream MUST end the stream with an `ai:Error` that carries the model's message.
+* A stream holds its connection to the model, and its observability span, until it is read to the end or closed. A
+  caller that stops reading early MUST call `close()` on the stream.
+* A provider MUST NOT change the current span of the caller's strand, either when the method returns or when the stream
+  ends, or the caller's later spans are nested under the stream's span or its call. Starting the span and opening the
+  stream on a separate strand (a `start`ed function), and closing the span on a separate strand as well, keeps the
+  caller's strand unchanged.
 
 ## 3. Embedding providers
 
@@ -1279,7 +1370,9 @@ public isolated distinct class Agent {
 
     public isolated function init(*AgentConfiguration config) returns Error?;
     public isolated function run(anydata|Prompt|Resume query, string sessionId = DEFAULT_SESSION_ID,
-            Context context = new, typedesc<Trace|anydata> td = <>) returns td|Error;
+            Context context = new,
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td = <>,
+            boolean enableStreaming = false) returns td|Error;
 }
 ```
 
@@ -1358,6 +1451,8 @@ The `run` method executes the agent for a query and binds the result to the type
 - `context`: An `ai:Context` passed to tools that declare an `ai:Context` parameter (see
   [Section 4](#4-tools)).
 - `td`: The expected return type, which is inferred from the call site.
+- `enableStreaming`: When `true`, `run` returns the response as a stream (see [Section 5.2.1](#521-streaming-a-run)).
+  The default is `false`.
 
 The expected return type determines the form of the result.
 
@@ -1392,6 +1487,79 @@ public function main() returns error? {
 
     // Full execution trace
     ai:Trace trace = check mathTutorAgent.run("What is 2 + 2?");
+}
+```
+
+#### 5.2.1. Streaming a run
+
+When `enableStreaming` is `true`, the expected type must be one of the following stream types. The agent then
+returns the response as it is generated, instead of waiting for the whole run to finish.
+
+| Expected type | Items |
+|---|---|
+| `stream<string, ai:Error?>` | The answer text, fragment by fragment. Tool calls run silently. The text written before tool calls is separated from the text that follows them by a blank line. |
+| `stream<ai:AgentEvent, ai:Error?>` | Every step of the run, as the events below. |
+
+`ai:AgentEvent` is one of the following records. Each carries a `kind` discriminator.
+
+- `ai:ContentDeltaEvent` and `ai:ReasoningDeltaEvent`: A fragment of the text, or of the reasoning, that the model is
+  generating, with the `iteration` (reasoning-action cycle) it belongs to. Cycles are numbered by model call
+  across the whole logical run, so a tool call resumed after a pause keeps the number of the cycle that proposed
+  it.
+- `ai:ToolCallEvent`: A tool call proposed by the model, emitted once its fragments are assembled, with the tool
+  `name`, the `arguments` and the optional `id`. The call runs only after this event has been read.
+- `ai:ToolResultEvent`: The outcome of a tool call: its `output`, whether it failed (`isError`), and the same `name`
+  and `id`. A call rejected by a human is reported as an error result.
+- `ai:ApprovalRequiredEvent`: Terminal event. The run paused for human approval (see
+  [Section 5.5](#55-human-in-the-loop-approval)). Continue it by passing an `ai:Resume` to `run`, which can be
+  streamed as well.
+- `ai:AgentCompletedEvent`: Terminal event. The run completed with the final `answer`.
+
+A run ends with exactly one terminal event. In the text stream, a pause for human approval ends the stream with an
+`ai:ApprovalRequiredError`. Any other failure ends either stream with an `ai:Error`.
+
+- Streaming produces text only. A structured type has no valid intermediate state, so a structured result is
+  requested without `enableStreaming`.
+- Setting a stream type without `enableStreaming = true`, or `enableStreaming = true` with a type that is not one of
+  the above, returns an `ai:Error` when `run` is called. The mismatch is not detected at compile time.
+- A streamed run makes progress only as the stream is consumed. Closing the stream abandons the run, and the turn is
+  not written to memory, as long as the run has not concluded. A run concludes, and writes the turn, when the event
+  that leads to its end is produced. That can be a few events before the `ai:AgentCompletedEvent`: for example, when
+  a tool call fails authorization, the run concludes with that call's `ai:ToolResultEvent`. Closing the stream after
+  that point does not undo the write.
+- Always read the stream to its end or close it. A streamed `ai:Resume` claims its pending approval when `run`
+  returns, and gives it back only if the stream is closed before it is first read. If giving it back fails, `close()`
+  returns the error and can be called again to retry. It is not given back, and `close()` returns an error, if
+  another run on the session has paused since; that run's pending approval is kept. A stream that is dropped
+  without being read to its end or closed loses the pending approval and, once it has been read, leaves the run's
+  observability span open.
+- The run's observability span opens on the first read, on the strand that reads the stream, and is that strand's
+  current span until the run ends, so the model and tool spans of the run are nested under it. Spans the caller
+  starts after `run` returns and before the first read are not.
+- A model response cut off by the token limit or stopped by the content filter ends the stream with an
+  `ai:LlmInvalidGenerationError` instead of being reported as the final answer. So does a response with tool calls
+  that stopped for a provider-specific reason (`ai:OTHER`), since its tool arguments may be incomplete. A text-only
+  response that ends with `ai:OTHER`, or without a finish reason, is taken as the answer. An empty text-only response
+  is an empty answer, as with a non-streamed run.
+- `close()` may be called from another strand while the stream is being read. The run is then abandoned at its next
+  step: a model response or tool batch still in progress is dropped, and the turn is not written to memory.
+- A panic in the model provider or a tool while the stream is read ends the stream with an `ai:Error`.
+- Read one streamed run on a session at a time. The check for a pending approval on the session happens when `run`
+  is called, so two streams on one session can both be open. If both reach a pause, the one that pauses later ends
+  with an `ai:Error` instead of replacing the other run's pending approval.
+
+```ballerina
+public function main() returns error? {
+    stream<ai:AgentEvent, ai:Error?> events = check weatherAgent.run("What is the weather in Colombo?",
+            enableStreaming = true);
+    check from ai:AgentEvent event in events
+        do {
+            if event is ai:ContentDeltaEvent {
+                io:print(event.content);
+            } else if event is ai:ToolCallEvent {
+                io:println("\nCalling ", event.name);
+            }
+        };
 }
 ```
 
@@ -1660,7 +1828,9 @@ public type AgentType DependentlyTypedAgent|FixedTypedAgent;
 
 public type DependentlyTypedAgent distinct isolated object {
     public isolated function run(anydata|Prompt|Resume query, string sessionId = DEFAULT_SESSION_ID,
-            Context context = new, typedesc<Trace|anydata> td = <>) returns td|Error;
+            Context context = new,
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td = <>,
+            boolean enableStreaming = false) returns td|Error;
 };
 
 public type FixedTypedAgent distinct isolated object {
@@ -1672,7 +1842,9 @@ public type FixedTypedAgent distinct isolated object {
 ```
 
 - `ai:DependentlyTypedAgent`: The `run` result type is inferred from the call site, as with `ai:Agent`, which
-  includes this type.
+  includes this type. Its `run` takes the `enableStreaming` parameter and accepts the stream types of
+  [Section 5.2.1](#521-streaming-a-run) as `td`, so a class that includes this type must declare `run` with the
+  same signature.
 - `ai:FixedTypedAgent`: `run` returns a value of the implementation's own `anydata` type, and `trace` returns the
   full `ai:Trace` of the execution.
 

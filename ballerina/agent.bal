@@ -193,15 +193,20 @@ public type DependentlyTypedAgent distinct isolated object {
     # previously paused run) to continue a run that paused for human approval. The input type is
     # what distinguishes the two - there is no separate resume operation.
     #
+    # Set `enableStreaming` to `true` and bind the result to `stream<string, Error?>` (the answer text) or
+    # `stream<AgentEvent, Error?>` (every step of the run) to receive the response as it is generated.
+    #
     # + query - A query to start a new turn (`anydata`/`Prompt`), or a `Resume` to continue a paused run
     # + sessionId - The ID associated with the agent memory
     # + context - The additional context that can be used during agent tool execution
     # + td - Type descriptor specifying the expected return type format
+    # + enableStreaming - Whether to stream the response; requires `td` to be one of the supported stream types
     # + return - The agent's response bound to `td`, or an `Error`
     public isolated function run(@display {label: "Query"} anydata|Prompt|Resume query,
             @display {label: "Session ID"} string sessionId = DEFAULT_SESSION_ID,
             Context context = new,
-            typedesc<Trace|anydata> td = <>) returns td|Error;
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td = <>,
+            @display {label: "Enable Streaming"} boolean enableStreaming = false) returns td|Error;
 };
 
 # Represents a reusable agent definition with a fixed `anydata` return type. Implementations typically
@@ -359,6 +364,31 @@ public isolated distinct class Agent {
     # + return - LLM response containing the tool calls or chat response (or an error if the call fails)
     isolated function selectNextTools(ExecutionProgress progress, string sessionId = DEFAULT_SESSION_ID)
             returns FunctionCall[]|string|Error {
+        var [messages, tools] = check self.prepareToolSelection(progress, sessionId);
+        ChatAssistantMessage response = check self.model->chat(messages, tools);
+        return self.interpretToolSelection(response, progress, sessionId);
+    }
+
+    # Streaming counterpart of `selectNextTools`: starts the LLM call that decides the next
+    # tool/step(s) and returns its chunk stream. A streamed run has no response schema (structured output
+    # is not supported when streaming), so the structured-output tool is not offered.
+    #
+    # + progress - Execution progress with the current query and execution history
+    # + sessionId - The ID associated with the agent memory
+    # + return - The model's chunk stream, or an error if the request could not be started
+    isolated function selectNextToolsAsStream(ExecutionProgress progress, string sessionId = DEFAULT_SESSION_ID)
+            returns stream<ChatMessageChunk, Error?>|Error {
+        var [messages, tools] = check self.prepareToolSelection(progress, sessionId);
+        return self.model->chatAsStream(messages, tools);
+    }
+
+    # Builds the messages and the tool definitions for the LLM call that decides the next step(s).
+    #
+    # + progress - Execution progress with the current query and execution history
+    # + sessionId - The ID associated with the agent memory
+    # + return - The messages and the tools to send to the LLM, or an error
+    isolated function prepareToolSelection(ExecutionProgress progress, string sessionId)
+            returns [ChatMessage[], ChatCompletionFunctions[]]|Error {
         ChatMessage[] messages = check createFunctionCallMessages(progress);
         messages.unshift(...progress.history);
         ToolLoadingStrategy toolLoadingStrategy = self.toolLoadingStrategy;
@@ -388,8 +418,18 @@ public isolated distinct class Agent {
                 messages = messages.toString(),
                 availableTools = filteredTools.toString()
         );
+        return [messages, filteredTools];
+    }
 
-        ChatAssistantMessage response = check self.model->chat(messages, filteredTools);
+    # Interprets the LLM's response to a tool selection request as the next step.
+    #
+    # + response - The LLM's response, whether received whole or assembled from a stream
+    # + progress - Execution progress with the current query and execution history
+    # + sessionId - The ID associated with the agent memory
+    # + return - The tool calls to execute, the final chat response, or an error if neither can be parsed
+    isolated function interpretToolSelection(ChatAssistantMessage response, ExecutionProgress progress,
+            string sessionId) returns FunctionCall[]|string|Error {
+        ResponseSchema? responseSchema = progress.responseSchema;
         FunctionCall[]? toolCalls = getToolCalls(response);
         if toolCalls is FunctionCall[] {
             if responseSchema is ResponseSchema {
@@ -438,6 +478,33 @@ public isolated distinct class Agent {
     # input type is what distinguishes a fresh turn from a resume - there is no separate resume
     # operation. A `Resume` for a session with no pending approval fails with `ApprovalNotFoundError`.
     #
+    # Set `enableStreaming` to `true` to receive the response as it is generated, binding the result to one of:
+    # - `stream<string, Error?>` - the answer text, fragment by fragment. Tool calls run silently; if the
+    #   run pauses for human approval, the stream ends with an `ApprovalRequiredError`.
+    # - `stream<AgentEvent, Error?>` - every step of the run: `ContentDeltaEvent`/`ReasoningDeltaEvent`s
+    #   as the model generates them, a `ToolCallEvent` for each proposed tool call and a `ToolResultEvent`
+    #   once it has run (or been rejected), ending with an `AgentCompletedEvent` carrying the final answer
+    #   or an `ApprovalRequiredEvent` if the run paused for human approval.
+    #
+    # Streaming produces text only - structured types have no valid intermediate state - so bind to a
+    # structured type without `enableStreaming` instead. Text the model generates alongside tool calls
+    # (e.g. "Let me look that up") is streamed too; in a `stream<string, Error?>` it is separated from the text
+    # that follows the tool calls by a blank line. A streamed run makes progress only as the stream is
+    # consumed, and a proposed tool call runs only after its `ToolCallEvent` has been read. Closing the stream
+    # abandons the run, and the turn is not written to memory, as long as the run has not concluded. A run
+    # concludes, and writes the turn, when the event that leads to its end is produced, which can be a few events
+    # before the `AgentCompletedEvent` (for example, when a tool call fails authorization, the run concludes with
+    # that call's `ToolResultEvent`). Closing the stream after that point does not undo the write.
+    # Always read the stream to its end or close it: a `Resume` claims its pending approval when `run` returns, and
+    # gives it back only if the stream is closed before it is first read. A stream that is dropped without being
+    # read to its end or closed loses the pending approval and, once it has been read, leaves the run's
+    # observability span open. The span opens on the first read, on the strand that reads the stream, and is that
+    # strand's current span until the run ends, so the model and tool spans of the run are nested under it.
+    #
+    # Read one streamed run on a session at a time. The check for a pending approval on the session happens when
+    # `run` is called, so two streams on one session can both be open. If both reach a pause, the one that pauses
+    # later ends with an `Error` instead of replacing the other run's pending approval.
+    #
     # **Note:** Calls to this function using the same session ID must be invoked sequentially by the caller,
     # as this operation is not thread-safe.
     #
@@ -445,27 +512,103 @@ public isolated distinct class Agent {
     # + sessionId - The ID associated with the agent memory
     # + context - The additional context that can be used during agent tool execution
     # + td - Type descriptor specifying the expected return type format
+    # + enableStreaming - Whether to stream the response; requires `td` to be one of the supported stream types
     # + return - The agent's response or an error
     public isolated function run(@display {label: "Query"} anydata|Prompt|Resume query,
             @display {label: "Session ID"} string sessionId = DEFAULT_SESSION_ID,
             Context context = new,
-            typedesc<Trace|anydata> td = <>) returns td|Error = @java:Method {
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td = <>,
+            @display {label: "Enable Streaming"} boolean enableStreaming = false) returns td|Error = @java:Method {
         'class: "io.ballerina.stdlib.ai.Agent"
     } external;
 
     private isolated function runInternal(@display {label: "Query"} anydata|Prompt|Resume query,
             @display {label: "Session ID"} string sessionId = DEFAULT_SESSION_ID,
-            Context context = new, typedesc<Trace|anydata> td = string) returns Trace|anydata|Error {
+            Context context = new,
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td = string,
+            boolean enableStreaming = false)
+            returns Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>|Error {
+
         // `anydata` includes `()`, so this is not caught at compile time - a nil query would
         // otherwise silently run an empty-prompt turn instead of failing fast.
         if query is () {
             return error("Query must not be nil.");
         }
+        if enableStreaming {
+            return self.runAsStream(query, sessionId, context, td);
+        }
+        if td !is typedesc<Trace|anydata> {
+            return error Error("Set `enableStreaming = true` to receive the agent's response as a stream.");
+        }
+        PreparedExecution|Trace|anydata|Error prepared = self.prepareExecution(query, sessionId, context, td);
+        if prepared is PreparedExecution {
+            return self.buildPreparedOutcome(prepared, executeAgentLoop(prepared.agentLoop), td);
+        }
+        return <Trace|anydata|Error>prepared;
+    }
 
+    # Starts a streamed run, returning a stream of the kind `td` asks for.
+    #
+    # + query - A query to start a new turn (`anydata`/`Prompt`), or a `Resume` to continue a paused run
+    # + sessionId - The ID associated with the agent memory
+    # + context - The additional context that can be used during agent tool execution
+    # + td - Type descriptor specifying the expected stream type
+    # + return - A stream of agent events or of answer text, or an error if the run could not be started
+    private isolated function runAsStream(anydata|Prompt|Resume query, string sessionId, Context context,
+            typedesc<Trace|anydata|stream<string, Error?>|stream<AgentEvent, Error?>> td)
+            returns stream<string, Error?>|stream<AgentEvent, Error?>|Error {
+        // Probe with empty streams of each supported kind, so the check is exactly "does a stream
+        // of this kind belong to `td`" - before the run is started and anything has side effects.
+        stream<AgentEvent, Error?> eventProbe = new;
+        stream<string, Error?> textProbe = new;
+        boolean textOnly;
+        if eventProbe.ensureType(td) !is error {
+            textOnly = false;
+        } else if textProbe.ensureType(td) !is error {
+            textOnly = true;
+        } else {
+            return error Error(string `Streaming is only supported for 'stream<string, ai:Error?>' or ` +
+                string `'stream<ai:AgentEvent, ai:Error?>'; found '${td.toString()}'.`);
+        }
+
+        // The span of the run is opened when the stream is first read, on the strand that reads it.
+        PreparedExecution|Trace|anydata|Error prepared = self.prepareExecution(query, sessionId, context, string,
+                deferSpan = true);
+        if prepared is Error && prepared !is ApprovalRequiredError {
+            return prepared;
+        }
+        if prepared !is PreparedExecution && prepared !is ApprovalRequiredError {
+            return error Error("Unexpected outcome while starting the agent execution.");
+        }
+        stream<AgentEvent, Error?> events;
+        if prepared is PreparedExecution {
+            prepared.agentLoop.markStreamed();
+            events = new (new AgentEventIterator(self, prepared));
+        } else {
+            // A previous run on this session is still awaiting a human decision; surface that
+            // pause as the stream's only event, just as the non-streaming path returns it.
+            AgentEvent[] pausedEvents = [toApprovalRequiredEvent(<ApprovalRequiredError>prepared)];
+            events = pausedEvents.toStream();
+        }
+        return textOnly ? new stream<string, Error?>(new AgentTextIterator(events)) : events;
+    }
+
+    # Performs everything that precedes the reasoning-action loop, for both a fresh turn and a
+    # `Resume`: the pending-approval guards, the observability span and the loop's initial state.
+    #
+    # + query - A query to start a new turn (`anydata`/`Prompt`), or a `Resume` to continue a paused run
+    # + sessionId - The ID associated with the agent memory
+    # + context - The additional context that can be used during agent tool execution
+    # + td - Type descriptor specifying the expected return type format
+    # + deferSpan - Whether to leave the observability span of a prepared execution unopened, for the
+    # caller to open with `PreparedExecution.openSpan` when it starts driving the loop
+    # + return - The prepared execution, or the call's outcome if it ends before any reasoning
+    isolated function prepareExecution(anydata|Prompt|Resume query, string sessionId, Context context,
+            typedesc<Trace|anydata> td, boolean deferSpan = false) returns PreparedExecution|Trace|anydata|Error {
         // A `Resume` input continues a run that paused for human approval instead of starting a
         // new turn; the input type is the sole discriminator between the two.
         if query is Resume {
-            return self.resumeInternal(sessionId, query.decisions, context, td);
+            return self.prepareResume(sessionId, query.decisions, context, td, deferSpan);
         }
 
         // Only an agent with at least one approval-gated tool can ever have paused, so only such an
@@ -512,34 +655,53 @@ public isolated distinct class Agent {
                 sessionId = sessionId
         );
 
-        observe:InvokeAgentSpan span = observe:createInvokeAgentSpan(self.systemPrompt.role);
-        span.addId(self.uniqueId);
-        span.addSessionId(sessionId);
-        span.addInput(queryString);
         string systemPrompt = getFomatedSystemPrompt(self.systemPrompt, self.skillCatalog);
 
         ResponseSchema? responseSchema = ();
         if td !is typedesc<string|Trace> && td is typedesc<anydata> {
             ResponseSchema|Error schema = getResponseSchemaForType(td);
             if schema is Error {
-                span.close(schema);
+                SpanOpener openErrorSpan = invokeAgentSpanOpener(self.systemPrompt.role, self.uniqueId, sessionId,
+                        queryString);
+                openErrorSpan(true).close(schema);
                 return schema;
             }
             responseSchema = schema;
             systemPrompt += getStructuredOutputInstruction();
         }
-        span.addSystemInstruction(systemPrompt);
+        SpanOpener openSpan = invokeAgentSpanOpener(self.systemPrompt.role, self.uniqueId, sessionId, queryString,
+                systemPrompt);
+        observe:InvokeAgentSpan? span = deferSpan ? () : openSpan(true);
         string|Prompt queryValue = query is Prompt ? query : query.toString();
         Credential? & readonly agentCredential = self.agentCredential;
         string? agentId = agentCredential is Credential ? agentCredential.id : ();
-        ExecutionTrace executionTrace = run(self, systemPrompt, queryValue, self.maxIter, self.verbose, agentId,
+        AgentLoop agentLoop = newRunLoop(self, systemPrompt, queryValue, self.maxIter, self.verbose, agentId,
             sessionId, context, executionId, startTime, responseSchema);
-        ChatUserMessage userMessage = {role: USER, content: queryValue};
-        return self.buildOutcome(executionId, userMessage, executionTrace, startTime, td, span, sessionId,
-            "Agent execution paused pending human approval",
-            "Agent execution completed successfully",
-            "Agent execution failed");
+        return {
+            agentLoop,
+            openSpan,
+            span,
+            executionId,
+            sessionId,
+            userMessage: {role: USER, content: queryValue},
+            startTime,
+            pauseLogMessage: "Agent execution paused pending human approval",
+            successLogMessage: "Agent execution completed successfully",
+            failedLogMessage: "Agent execution failed"
+        };
     }
+
+    # Turns the `ExecutionTrace` of a prepared execution into the agent's public result.
+    #
+    # + prepared - The execution the trace belongs to
+    # + executionTrace - The trace produced by driving the prepared execution's loop
+    # + td - Type descriptor specifying the expected return type format
+    # + return - The agent's response bound to `td`, or an error
+    isolated function buildPreparedOutcome(PreparedExecution prepared, ExecutionTrace executionTrace,
+            typedesc<Trace|anydata> td) returns Trace|anydata|Error =>
+        self.buildOutcome(prepared.executionId, prepared.userMessage, executionTrace, prepared.startTime, td,
+            openedSpan(prepared), prepared.sessionId, prepared.pauseLogMessage, prepared.successLogMessage,
+            prepared.failedLogMessage);
 
     # Builds the `ApprovalRequiredError`/`Trace` for a still-live pending approval, without
     # starting a new run - used when `run()` is called again before the pending decision on
@@ -576,30 +738,29 @@ public isolated distinct class Agent {
             "", "");
     }
 
-    # Continues a run that paused for human approval on `sessionId`, applying the supplied decisions.
-    # Reached from `run` when its input is a `Resume`; not a public entry point of its own.
+    # Prepares the continuation of a run that paused for human approval on `sessionId`, applying the
+    # supplied decisions. Reached from `run` when its input is a `Resume`; not a public entry point of its own.
     #
     # + sessionId - The ID associated with the agent memory
     # + decisions - The human's decisions, keyed by `ApprovalRequest.id`
     # + context - The additional context that can be used during agent tool execution
     # + td - Type descriptor specifying the expected return type format
-    # + return - The agent's response bound to `td`, or an error
-    private isolated function resumeInternal(string sessionId, map<HumanDecision> decisions,
-            Context context = new, typedesc<Trace|anydata> td = string) returns Trace|anydata|Error {
+    # + deferSpan - Whether to leave the observability span of the prepared execution unopened
+    # + return - The prepared execution, or an error if the resume is rejected
+    private isolated function prepareResume(string sessionId, map<HumanDecision> decisions,
+            Context context, typedesc<Trace|anydata> td, boolean deferSpan) returns PreparedExecution|Error {
         log:printDebug("Agent resume started",
                 agentId = self.agentId,
                 sessionId = sessionId
         );
 
-        // Opened before the guard checks below so a rejected resume (no pending approval, corrupted
-        // state, unknown id) still produces one errored span, matching how the fresh-run path traces
-        // its own early failures (e.g. a bad `td` schema).
-        observe:InvokeAgentSpan span = observe:createInvokeAgentSpan(self.systemPrompt.role);
-        span.addId(self.uniqueId);
-        span.addSessionId(sessionId);
-        // A resume has no query; its input is the human's decisions. Recorded before the guards
-        // so even a rejected resume's span shows which decisions were attempted.
-        span.addInput(string `resume decisions: ${decisions.toJsonString()}`);
+        // A rejected resume (no pending approval, corrupted state, unknown id) still produces one errored
+        // span, matching how the fresh-run path traces its own early failures (e.g. a bad `td` schema). A
+        // resume has no query; its input is the human's decisions, so even a rejected resume's span shows
+        // which decisions were attempted.
+        string spanInput = string `resume decisions: ${decisions.toJsonString()}`;
+        SpanOpener openRejectedSpan = invokeAgentSpanOpener(self.systemPrompt.role, self.uniqueId, sessionId,
+                spanInput);
 
         // Claimed eagerly (removed from the store immediately, not just on resolution), so a
         // concurrent duplicate resume for the same session finds nothing and fails
@@ -609,13 +770,13 @@ public isolated distinct class Agent {
         // same batch), so claiming here composes correctly with that existing flow.
         PendingApproval?|Error pendingApprovalResult = self.checkpointer.takeCheckpoint(sessionId);
         if pendingApprovalResult is Error {
-            span.close(pendingApprovalResult);
+            openRejectedSpan(true).close(pendingApprovalResult);
             return pendingApprovalResult;
         }
         if pendingApprovalResult is () {
             ApprovalNotFoundError notFound =
                 error ApprovalNotFoundError("No pending approval found for session '" + sessionId + "'.");
-            span.close(notFound);
+            openRejectedSpan(true).close(notFound);
             return notFound;
         }
         PendingApproval pendingApproval = pendingApprovalResult;
@@ -629,7 +790,7 @@ public isolated distinct class Agent {
                 error Error("The pending approval for session '" + sessionId + "' has a corrupted history " +
                     "snapshot and cannot be resumed. This should never happen with the built-in " +
                     "`ShortTermMemory`; check any custom `ShortTermMemoryStore` implementation in use.");
-            span.close(corrupted);
+            openRejectedSpan(true).close(corrupted);
             return corrupted;
         }
 
@@ -637,21 +798,20 @@ public isolated distinct class Agent {
         // before returning, rather than leaving it lost after a caller mistake.
         string[] unknownIds = findUnknownApprovalIds(decisions, pendingApproval.pendingRequests);
         if unknownIds.length() > 0 {
-            self.restoreClaimedApproval(pendingApproval, sessionId);
+            Error? restoreErr = self.restoreClaimedApproval(pendingApproval, sessionId);
+            // The caller's mistake is still the error to report; a failed restore is carried as its cause.
             UnknownApprovalIdError unknown = error UnknownApprovalIdError(
                     string `The following ids are not currently pending for session '${sessionId}': ` +
-                        unknownIds.toString());
-            span.close(unknown);
+                        unknownIds.toString(), restoreErr);
+            openRejectedSpan(true).close(unknown);
             return unknown;
         }
 
-        // Emit a dedicated child span so the human's decisions are visible as their own node in
+        // The span gets a dedicated child span, so the human's decisions are visible as their own node in
         // the trace, making it clear at a glance where and how a human intervened on resume.
-        observe:ResolveHumanApprovalSpan resolveSpan = observe:createResolveHumanApprovalSpan(sessionId);
-        resolveSpan.addDecisions(from ApprovalRequest req in pendingApproval.pendingRequests
+        json resolvedDecisions = from ApprovalRequest req in pendingApproval.pendingRequests
             where decisions.hasKey(req.id)
-            select {id: req.id, toolName: req.toolName, outcome: decisions.get(req.id).outcome});
-        resolveSpan.close();
+            select {id: req.id, toolName: req.toolName, outcome: decisions.get(req.id).outcome};
 
         // Carry the original run's start time forward, so `Trace.startTime` reflects the
         // whole logical run rather than just this resume call.
@@ -668,32 +828,59 @@ public isolated distinct class Agent {
         if td !is typedesc<string|Trace> && td is typedesc<anydata> {
             ResponseSchema|Error schema = getResponseSchemaForType(td);
             if schema is Error {
-                span.close(schema);
+                openRejectedSpan(true).close(schema);
                 return schema;
             }
             responseSchema = schema;
         }
-        ExecutionTrace executionTrace = resumeRun(self, pendingApproval, decisions, self.maxIter,
+        SpanOpener openSpan = invokeAgentSpanOpener(self.systemPrompt.role, self.uniqueId, sessionId, spanInput,
+                resolvedDecisions = resolvedDecisions.cloneReadOnly());
+        observe:InvokeAgentSpan? span = deferSpan ? () : openSpan(true);
+        AgentLoop agentLoop = newResumeLoop(self, pendingApproval, decisions, self.maxIter,
             self.verbose, agentId, sessionId, context, responseSchema);
-        // Safe: `isPendingApprovalHistoryValid` above already guarantees this index is in range.
-        ChatUserMessage userMessage = <ChatUserMessage>pendingApproval.history[pendingApproval.historyPrefixLength - 1];
-        return self.buildOutcome(executionId, userMessage, executionTrace, startTime, td, span, sessionId,
-            "Agent execution paused again pending human approval",
-            "Agent resume completed successfully",
-            "Agent resume failed");
+        return {
+            agentLoop,
+            openSpan,
+            span,
+            executionId,
+            sessionId,
+            // Safe: `isPendingApprovalHistoryValid` above already guarantees this index is in range.
+            userMessage: <ChatUserMessage>pendingApproval.history[pendingApproval.historyPrefixLength - 1],
+            startTime,
+            claimedApproval: pendingApproval,
+            pauseLogMessage: "Agent execution paused again pending human approval",
+            successLogMessage: "Agent resume completed successfully",
+            failedLogMessage: "Agent resume failed"
+        };
     }
 
-    # Re-persists a `PendingApproval` claimed by `take()` when a resume call names an unknown
-    # id before anything was actually resolved, so the caller can simply retry resume with a
-    # corrected decision instead of losing the pause.
+    # Re-persists a `PendingApproval` claimed by `take()` before anything was actually resolved (a resume
+    # call naming an unknown id, or a resumed stream closed before it was read), so the caller can still
+    # resume it instead of losing the pause.
     #
     # + pendingApproval - The claimed pending approval to restore, unchanged
     # + sessionId - The ID associated with the agent memory
-    private isolated function restoreClaimedApproval(PendingApproval pendingApproval, string sessionId) {
+    # + return - An error if the pending approval could not be persisted again
+    isolated function restoreClaimedApproval(PendingApproval pendingApproval, string sessionId) returns Error? {
+        // Another run on the session may have paused since this approval was claimed (for example, while a
+        // resumed stream was left unread); its pending approval is kept rather than replaced.
+        PendingApproval?|Error existing = self.checkpointer.getCheckpoint(sessionId);
+        if existing is Error {
+            log:printError("Failed to check the session's pending approval before restoring one", existing,
+                    sessionId = sessionId);
+            return error Error(string `Failed to restore the pending approval for session '${sessionId}'.`,
+                    existing);
+        }
+        if existing is PendingApproval && existing.executionId != pendingApproval.executionId
+                && isPendingApprovalHistoryValid(existing) {
+            return error Error(string `The pending approval for session '${sessionId}' was not restored: ` +
+                    string `another run on the session is now awaiting human approval.`);
+        }
         Error? restoreErr = self.checkpointer.putCheckpoint(pendingApproval);
         if restoreErr is Error {
-            log:printError("Failed to restore the claimed pending approval after an invalid resume call",
-                    restoreErr, sessionId = sessionId);
+            log:printError("Failed to restore the claimed pending approval", restoreErr, sessionId = sessionId);
+            return error Error(string `Failed to restore the pending approval for session '${sessionId}'.`,
+                    restoreErr);
         }
     }
 
@@ -704,7 +891,7 @@ public isolated distinct class Agent {
     #
     # + executionId - Identifier of the logical execution this outcome belongs to
     # + userMessage - The turn's user message, for the returned `Trace`
-    # + executionTrace - The trace produced by `run`/`resumeRun` for this call
+    # + executionTrace - The trace produced by driving the prepared execution's loop for this call
     # + startTime - The logical run's start time, for the returned `Trace`
     # + td - Type descriptor specifying the expected return type format
     # + span - Observability span for this call, closed with the outcome

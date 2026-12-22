@@ -379,6 +379,15 @@ isolated client class SkillsMockLLM {
 
     isolated remote function generate(Prompt prompt, typedesc<anydata> td = <>) returns td|Error = external;
 
+    isolated remote function chatAsStream(ChatMessage[]|ChatUserMessage messages, ChatCompletionFunctions[] tools = [],
+            string? stop = ()) returns stream<ChatMessageChunk, Error?>|Error {
+        return error Error("chatAsStream not implemented in SkillsMockLLM");
+    }
+
+    isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
+        return error Error("generateAsStream not implemented in SkillsMockLLM");
+    }
+
     isolated function getSystemPrompt() returns string {
         lock {
             return self.systemPrompt;
