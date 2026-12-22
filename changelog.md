@@ -10,6 +10,7 @@ This file documents all significant changes made to the Ballerina AI package acr
   `ai:ModelProvider` implementations, which must implement both methods. A text stream from `generateAsStream`
   ends with an `ai:LlmInvalidGenerationError` when the model stops at its token limit or its content filter.
   Providers can implement `generateAsStream` with `ai:toTextStream`, which turns a chunk stream into its text
+  fragments.
 - [Add Streaming Support to `ai:Agent.run`](https://github.com/ballerina-platform/module-ballerina-ai/pull/174)
   - `Agent.run` accepts `enableStreaming = true` and returns `stream<string, ai:Error?>` (the answer text) or
     `stream<ai:AgentEvent, ai:Error?>` (every step of the run, including tool calls and human-approval pauses)

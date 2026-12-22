@@ -385,7 +385,7 @@ isolated client class SkillsMockLLM {
     }
 
     isolated remote function generateAsStream(Prompt prompt) returns stream<string, Error?>|Error {
-        return error Error("generateAsStream not implemented");
+        return error Error("generateAsStream not implemented in SkillsMockLLM");
     }
 
     isolated function getSystemPrompt() returns string {
