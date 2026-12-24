@@ -18,11 +18,10 @@
 
 package io.ballerina.stdlib.ai;
 
+import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.tika.exception.TikaException;
 import org.apache.tika.exception.WriteLimitReachedException;
-import org.apache.tika.parser.Parser;
 import org.apache.tika.parser.microsoft.ooxml.OOXMLParser;
-import org.apache.tika.parser.pdf.PDFParser;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 import org.xml.sax.SAXException;
@@ -41,7 +40,8 @@ public class TextDataLoaderTest {
 
     private static final String DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     private static final String PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-    private static final long NO_LIMIT = Integer.MAX_VALUE;
+    private static final long NO_LIMIT = Long.MAX_VALUE;
+    private static final long MB = 1024 * 1024;
 
     private static String resource(String name) {
         return Paths.get(System.getProperty("user.dir"))
@@ -51,14 +51,14 @@ public class TextDataLoaderTest {
                 .toString();
     }
 
-    private static String parse(String path, long maxContentLength, Parser parser, String mimeType)
+    private static String parseDocx(String path, long maxContentLength)
             throws TikaException, IOException, SAXException {
-        return TextDataLoader.parse(path, maxContentLength, parser, mimeType).content();
+        return TextDataLoader.parseOoxml(path, DOCX, maxContentLength, NO_LIMIT, NO_LIMIT).content();
     }
 
     @Test
     public void testParsePDF() throws TikaException, IOException, SAXException {
-        String content = parse(resource("TestDoc.pdf"), NO_LIMIT, new PDFParser(), "application/pdf");
+        String content = TextDataLoader.parsePdf(resource("TestDoc.pdf"), NO_LIMIT).content();
 
         Assert.assertNotNull(content, "PDF parsing result should not be null");
         Assert.assertFalse(content.trim().isEmpty(), "PDF parsing result should not be empty");
@@ -67,7 +67,7 @@ public class TextDataLoaderTest {
 
     @Test
     public void testParseOfficeXDocx() throws TikaException, IOException, SAXException {
-        String result = parse(resource("TestDoc.docx"), NO_LIMIT, new OOXMLParser(), DOCX);
+        String result = parseDocx(resource("TestDoc.docx"), NO_LIMIT);
 
         Assert.assertNotNull(result, "DOCX parsing result should not be null");
         Assert.assertFalse(result.trim().isEmpty(), "DOCX parsing result should not be empty");
@@ -76,7 +76,8 @@ public class TextDataLoaderTest {
 
     @Test
     public void testParseOfficeXPptx() throws TikaException, IOException, SAXException {
-        String result = parse(resource("Test presentation.pptx"), NO_LIMIT, new OOXMLParser(), PPTX);
+        String result = TextDataLoader.parseOoxml(resource("Test presentation.pptx"), PPTX, NO_LIMIT, NO_LIMIT,
+                NO_LIMIT).content();
 
         Assert.assertNotNull(result, "PPTX parsing result should not be null");
         Assert.assertFalse(result.trim().isEmpty(), "PPTX parsing result should not be empty");
@@ -85,7 +86,7 @@ public class TextDataLoaderTest {
 
     @Test(expectedExceptions = IOException.class)
     public void testParseOfficeXWithInvalidPath() throws TikaException, IOException, SAXException {
-        parse("non-existent-file.docx", NO_LIMIT, new OOXMLParser(), DOCX);
+        parseDocx("non-existent-file.docx", NO_LIMIT);
     }
 
     @Test
@@ -93,7 +94,7 @@ public class TextDataLoaderTest {
         // About 5 MB of text that compresses to a few KB: far past POI's 100x zip-bomb ratio.
         Path docx = createDocx("A".repeat(5_000_000));
         try {
-            parse(docx.toString(), NO_LIMIT, new OOXMLParser(), DOCX);
+            parseDocx(docx.toString(), NO_LIMIT);
             Assert.fail("A DOCX that expands more than 100x should be rejected as a zip bomb");
         } catch (TikaException | SAXException | IOException e) {
             Assert.assertTrue(causeChainMentions(e, "Zip bomb"), "Unexpected error: " + e);
@@ -106,7 +107,7 @@ public class TextDataLoaderTest {
     public void testDocxTextLongerThanLimitIsRejected() throws IOException {
         Path docx = createDocx(randomText(200_000));
         try {
-            parse(docx.toString(), 1_000, new OOXMLParser(), DOCX);
+            parseDocx(docx.toString(), 1_000);
             Assert.fail("Text longer than the limit should be rejected");
         } catch (TikaException | SAXException | IOException e) {
             Assert.assertTrue(WriteLimitReachedException.isWriteLimitReached(e), "Unexpected error: " + e);
@@ -120,7 +121,7 @@ public class TextDataLoaderTest {
         String text = randomText(200_000);
         Path docx = createDocx(text);
         try {
-            String content = parse(docx.toString(), 1_000_000, new OOXMLParser(), DOCX);
+            String content = parseDocx(docx.toString(), 1_000_000);
             Assert.assertEquals(content.trim(), text);
         } finally {
             Files.delete(docx);
@@ -130,11 +131,63 @@ public class TextDataLoaderTest {
     @Test
     public void testPdfTextLongerThanLimitIsRejected() {
         try {
-            parse(resource("TestDoc.pdf"), 10, new PDFParser(), "application/pdf");
+            TextDataLoader.parsePdf(resource("TestDoc.pdf"), 10);
             Assert.fail("Text longer than the limit should be rejected");
         } catch (TikaException | SAXException | IOException e) {
             Assert.assertTrue(WriteLimitReachedException.isWriteLimitReached(e), "Unexpected error: " + e);
         }
+    }
+
+    @Test
+    public void testExpansionLimitsDoNotDependOnPoiSettings() throws IOException {
+        // Expands to 5 MB but compresses well under POI's ratio, so only the loader's own limits can reject it.
+        Path docx = createDocx(randomText(5_000_000));
+        double minInflateRatio = ZipSecureFile.getMinInflateRatio();
+        ZipSecureFile.setMinInflateRatio(-1.0d);
+        try {
+            TextDataLoader.checkOoxmlExpansion(docx.toString(), MB, NO_LIMIT);
+            Assert.fail("An entry larger than maxEntrySize should be rejected");
+        } catch (TextDataLoader.DocumentLimitException e) {
+            Assert.assertTrue(e.getMessage().contains("textDataLoaderLimits.maxEntrySize"), e.getMessage());
+        } finally {
+            ZipSecureFile.setMinInflateRatio(minInflateRatio);
+        }
+        try {
+            TextDataLoader.checkOoxmlExpansion(docx.toString(), NO_LIMIT, 2 * MB);
+            Assert.fail("A package larger than maxExpandedSize should be rejected");
+        } catch (TextDataLoader.DocumentLimitException e) {
+            Assert.assertTrue(e.getMessage().contains("textDataLoaderLimits.maxExpandedSize"), e.getMessage());
+        } finally {
+            Files.delete(docx);
+        }
+    }
+
+    @Test
+    public void testOoxmlWithTooManyEntriesIsRejected() throws IOException {
+        Path docx = Files.createTempFile("text-data-loader-test", ".docx");
+        try (OutputStream out = Files.newOutputStream(docx); ZipOutputStream zip = new ZipOutputStream(out)) {
+            for (int i = 0; i <= 1_000; i++) {
+                addEntry(zip, "entry" + i + ".xml", "<a/>");
+            }
+        }
+        try {
+            TextDataLoader.checkOoxmlExpansion(docx.toString(), NO_LIMIT, NO_LIMIT);
+            Assert.fail("A package with more than 1,000 entries should be rejected");
+        } catch (TextDataLoader.DocumentLimitException e) {
+            Assert.assertTrue(e.getMessage().contains("more than 1000 entries"), e.getMessage());
+        } finally {
+            Files.delete(docx);
+        }
+    }
+
+    @Test
+    public void testLoadingTikaLeavesPoiZipSettingsUnchanged() {
+        // Loading TextDataLoader loads Tika's OOXMLParser, which turns off POI's zip-bomb ratio and raises POI's
+        // entry-count limit to 10,000 for the whole JVM. TextDataLoader must put both back.
+        new OOXMLParser();
+        TextDataLoader.extractMetadata(new org.apache.tika.metadata.Metadata());
+        Assert.assertEquals(ZipSecureFile.getMinInflateRatio(), 0.01d);
+        Assert.assertEquals(ZipSecureFile.getMaxFileCount(), 1_000L);
     }
 
     private static boolean causeChainMentions(Throwable e, String text) {

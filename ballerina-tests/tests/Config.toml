@@ -1,3 +1,10 @@
 [ballerina.observe]
 tracingEnabled = true
 tracingProvider = "mock"
+
+# Low limits for text-data-loader-limits-test.bal, which checks they reach TextDataLoader.load().
+[ballerina.ai.textDataLoaderLimits]
+maxFileSize = 8192
+maxContentLength = 100
+maxEntrySize = 10000
+maxExpandedSize = 20000

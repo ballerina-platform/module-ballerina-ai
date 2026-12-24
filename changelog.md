@@ -5,10 +5,10 @@ This file documents all significant changes made to the Ballerina AI package acr
 ## [Unreleased]
 
 ### Fixed
-- Bound the text `ai:TextDataLoader` extracts from a document. A small compressed DOCX or PPTX can no longer expand
-  until the process runs out of memory: the loader turns POI's zip-bomb check back on, limits the file size
-  (`textDataLoaderMaxFileSize`, 100 MB by default) and the extracted text (`textDataLoaderMaxContentLength`,
-  10,000,000 characters by default), and returns an `ai:Error` when a limit is passed or memory runs out.
+- Bound the memory `ai:TextDataLoader` uses to load a document. A small compressed DOCX or PPTX can no longer expand
+  until the process runs out of memory. The new `textDataLoaderLimits` configurable value limits the file size, the
+  extracted text, and how far a DOCX or PPTX may expand; PDFs keep at most 64 MB of decoded streams in memory; and
+  loading Tika no longer changes POI's zip-bomb settings for the rest of the process.
 
 ## [1.19.0] - 2026-12-21
 

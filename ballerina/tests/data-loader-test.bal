@@ -288,8 +288,8 @@ function testTextDataLoaderRejectsDocxZipBomb() returns error? {
 function testTextDataLoaderRejectsTextLongerThanLimit() {
     (TextDocument|Error)[] results = [
         readPdfNative("tests/resources/data-loader/TestDoc.pdf", 5),
-        readDocxNative("tests/resources/data-loader/TestDoc.docx", 5),
-        readPptxNative("tests/resources/data-loader/Test presentation.pptx", 5),
+        readDocxNative("tests/resources/data-loader/TestDoc.docx", 5, MB, MB),
+        readPptxNative("tests/resources/data-loader/Test presentation.pptx", 5, MB, MB),
         readMarkupDocument("tests/resources/data-loader/Test.md", 5)
     ];
     foreach TextDocument|Error result in results {
@@ -308,5 +308,32 @@ function testTextDataLoaderRejectsFileLargerThanLimit() {
         test:assertFail("A file larger than the limit should be rejected");
     }
     test:assertTrue(result.message().includes("exceeds the maximum of 10 bytes"), result.message());
-    test:assertEquals(checkFileSize(pdfPath, textDataLoaderMaxFileSize), ());
+    test:assertEquals(checkFileSize(pdfPath, textDataLoaderLimits.maxFileSize), ());
+}
+
+const MB = 1024 * 1024;
+
+@test:Config {groups: ["document-loader", "error-handling", "docx", "pptx"]}
+function testTextDataLoaderRejectsOoxmlEntryLargerThanLimit() {
+    (TextDocument|Error)[] results = [
+        readDocxNative("tests/resources/data-loader/TestDoc.docx", MB, 100, MB),
+        readPptxNative("tests/resources/data-loader/Test presentation.pptx", MB, 100, MB)
+    ];
+    foreach TextDocument|Error result in results {
+        if result !is Error {
+            test:assertFail("An entry that expands past the limit should be rejected");
+        }
+        test:assertTrue(result.message().includes("expands to more than 100 bytes, the maximum set by " +
+                "'textDataLoaderLimits.maxEntrySize'"), result.message());
+    }
+}
+
+@test:Config {groups: ["document-loader", "error-handling", "docx"]}
+function testTextDataLoaderRejectsOoxmlExpandingPastLimit() {
+    TextDocument|Error result = readDocxNative("tests/resources/data-loader/TestDoc.docx", MB, MB, 1000);
+    if result !is Error {
+        test:assertFail("A document whose entries together expand past the limit should be rejected");
+    }
+    test:assertTrue(result.message().includes("expands to more than 1000 bytes, the maximum set by " +
+            "'textDataLoaderLimits.maxExpandedSize'"), result.message());
 }
