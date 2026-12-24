@@ -18,6 +18,13 @@ import ballerina/file;
 import ballerina/io;
 import ballerina/jballerina.java;
 
+# The largest file, in bytes, that `TextDataLoader` loads. Larger files are rejected with an `ai:Error`.
+configurable int textDataLoaderMaxFileSize = 100 * 1024 * 1024;
+
+# The most characters of text that `TextDataLoader` extracts from one file. A file with more text is rejected
+# with an `ai:Error`, so that a small compressed document cannot expand to exhaust the memory of the process.
+configurable int textDataLoaderMaxContentLength = 10000000;
+
 # Represents a data loader that can load documents from various sources.
 public type DataLoader isolated object {
     # Loads documents from a source.
@@ -63,19 +70,20 @@ isolated function loadDocument(string path) returns Document|Error {
         string extension = getFileExtension(path);
         return error Error(string `Unsupported file type: ${extension}`);
     }
+    check checkFileSize(path, textDataLoaderMaxFileSize);
 
     match fileType {
         HTML|HTM|MARKDOWN => {
-            return readMarkupDocument(path);
+            return readMarkupDocument(path, textDataLoaderMaxContentLength);
         }
         PDF => {
-            return readPdfNative(path);
+            return readPdfNative(path, textDataLoaderMaxContentLength);
         }
         DOCX => {
-            return readDocxNative(path);
+            return readDocxNative(path, textDataLoaderMaxContentLength);
         }
         PPTX => {
-            return readPptxNative(path);
+            return readPptxNative(path, textDataLoaderMaxContentLength);
         }
     }
     return error Error("Unexpected error in file type processing");
@@ -113,11 +121,15 @@ isolated function getFileExtension(string path) returns string {
     return fileName.substring(lastDotIndex + 1).toLowerAscii();
 }
 
-isolated function readMarkupDocument(string filePath) returns TextDocument|Error {
+isolated function readMarkupDocument(string filePath, int maxContentLength) returns TextDocument|Error {
     do {
         string fileName = check file:basename(filePath);
         file:MetaData meta = check file:getMetaData(filePath);
         string content = check io:fileReadString(filePath);
+        if content.length() > maxContentLength {
+            return error Error(string `Text in document '${fileName}' exceeds the maximum of ${
+                maxContentLength} characters set by 'textDataLoaderMaxContentLength'`);
+        }
         Metadata metadata = {fileName, modifiedAt: meta.modifiedTime, fileSize: <decimal>meta.size};
         return {content, metadata};
     } on fail error e {
@@ -125,17 +137,28 @@ isolated function readMarkupDocument(string filePath) returns TextDocument|Error
     }
 }
 
-isolated function readPdfNative(string path) returns TextDocument|Error = @java:Method {
+isolated function checkFileSize(string path, int maxFileSize) returns Error? {
+    file:MetaData|error meta = file:getMetaData(path);
+    if meta is error {
+        return error Error(string `Failed to read the size of file '${path}': ${meta.message()}`, meta);
+    }
+    if meta.size > maxFileSize {
+        return error Error(string `File '${path}' is ${meta.size} bytes, which exceeds the maximum of ${
+            maxFileSize} bytes set by 'textDataLoaderMaxFileSize'`);
+    }
+}
+
+isolated function readPdfNative(string path, int maxContentLength) returns TextDocument|Error = @java:Method {
     'class: "io.ballerina.stdlib.ai.TextDataLoader",
     name: "readPdf"
 } external;
 
-isolated function readDocxNative(string path) returns TextDocument|Error = @java:Method {
+isolated function readDocxNative(string path, int maxContentLength) returns TextDocument|Error = @java:Method {
     'class: "io.ballerina.stdlib.ai.TextDataLoader",
     name: "readDocx"
 } external;
 
-isolated function readPptxNative(string path) returns TextDocument|Error = @java:Method {
+isolated function readPptxNative(string path, int maxContentLength) returns TextDocument|Error = @java:Method {
     'class: "io.ballerina.stdlib.ai.TextDataLoader",
     name: "readPptx"
 } external;

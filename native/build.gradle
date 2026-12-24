@@ -52,6 +52,7 @@ dependencies {
         exclude group: 'org.bouncycastle', module: 'bcpkix-jdk18on'
         exclude group: 'com.healthmarketscience.jackcess', module: 'jackcess-encrypt'
     }
+    implementation group: 'org.apache.poi', name: 'poi-ooxml', version: "${poiVersion}"
 
     checkstyle project(":checkstyle")
     checkstyle "com.puppycrawl.tools:checkstyle:${checkstylePluginVersion}"

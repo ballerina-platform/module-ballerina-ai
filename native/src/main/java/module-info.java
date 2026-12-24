@@ -26,5 +26,6 @@ module io.ballerina.stdlib.ai {
     requires org.apache.tika.parser.pdf;
     requires java.xml;
     requires org.apache.tika.parser.microsoft;
+    requires org.apache.poi.ooxml;
     exports io.ballerina.stdlib.ai;
 }

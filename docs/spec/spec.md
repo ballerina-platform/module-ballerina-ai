@@ -2297,6 +2297,17 @@ ai:TextDataLoader loader = check new ("./docs/leave-policy.pdf", "./docs/handboo
 ai:Document|ai:Document[] documents = check loader.load();
 ```
 
+`load` returns an `ai:Error` for a file larger than `textDataLoaderMaxFileSize` bytes (100 MB by default), for a file
+whose text is longer than `textDataLoaderMaxContentLength` characters (10,000,000 by default), for a DOCX or PPTX file
+whose contents expand to more than 100 times their compressed size, and when there is not enough memory to read a
+file. Both limits are configurable values of the module and must be positive.
+
+```toml
+[ballerina.ai]
+textDataLoaderMaxFileSize = 52428800
+textDataLoaderMaxContentLength = 5000000
+```
+
 ### 7.3. Chunkers
 
 A `Chunker` splits a document into chunks.

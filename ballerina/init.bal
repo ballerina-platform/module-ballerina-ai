@@ -20,6 +20,9 @@ import ballerina/jballerina.java;
 configurable Wso2ProviderConfig? wso2ProviderConfig = ();
 
 isolated function init() returns Error? {
+    if textDataLoaderMaxFileSize <= 0 || textDataLoaderMaxContentLength <= 0 {
+        return error Error("'textDataLoaderMaxFileSize' and 'textDataLoaderMaxContentLength' must be positive");
+    }
     Wso2ProviderConfig? config = wso2ProviderConfig;
     if config is () {
         defaultModelProvider = ();
