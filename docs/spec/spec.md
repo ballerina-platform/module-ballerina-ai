@@ -2297,6 +2297,29 @@ ai:TextDataLoader loader = check new ("./docs/leave-policy.pdf", "./docs/handboo
 ai:Document|ai:Document[] documents = check loader.load();
 ```
 
+`load` returns an `ai:Error` for a file that passes one of the limits in the `textDataLoaderLimits` configurable
+value, which bound the memory used to load a file. Each limit must be positive.
+
+```ballerina
+public type TextDataLoaderLimits record {|
+    int maxFileSize = 100 * 1024 * 1024;     // the largest file, in bytes
+    int maxContentLength = 10000000;         // the most characters of text extracted from a file
+    int maxEntrySize = 50 * 1024 * 1024;     // the most bytes one entry of a DOCX or PPTX file may expand to
+    int maxExpandedSize = 100 * 1024 * 1024; // the most bytes all entries of a DOCX or PPTX file may expand to
+|};
+```
+
+A DOCX or PPTX file is also rejected if it has more than 1,000 entries. The expansion limits are checked by expanding
+each entry without keeping it, before the file is parsed. A PDF file is read from disk, and at most 64 MB of its
+decoded streams are kept in memory; the rest are written to temporary files. `load` also returns an `ai:Error`, as a
+best effort, when there is not enough memory to read a file.
+
+```toml
+[ballerina.ai.textDataLoaderLimits]
+maxFileSize = 52428800
+maxContentLength = 5000000
+```
+
 ### 7.3. Chunkers
 
 A `Chunker` splits a document into chunks.

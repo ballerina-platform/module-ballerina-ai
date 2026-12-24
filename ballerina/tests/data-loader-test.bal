@@ -271,3 +271,69 @@ function testTextDataLoaderMultipleFilesWithInvalidFile() returns error? {
     }
     test:assertFail("Constructor should return error when any file doesn't exist");
 }
+
+@test:Config {groups: ["docx", "document-loader", "error-handling"]}
+function testTextDataLoaderRejectsDocxZipBomb() returns error? {
+    // A 6 KB DOCX whose text expands to 5,000,000 characters.
+    TextDataLoader loader = check new ("tests/resources/data-loader/ZipBomb.docx");
+
+    Document[]|Document|Error result = loader.load();
+    if result !is Error {
+        test:assertFail("A DOCX that expands more than 100x should be rejected");
+    }
+    test:assertTrue(result.message().includes("Zip bomb"), result.message());
+}
+
+@test:Config {groups: ["document-loader", "error-handling", "pdf", "docx", "pptx", "md"]}
+function testTextDataLoaderRejectsTextLongerThanLimit() {
+    (TextDocument|Error)[] results = [
+        readPdfNative("tests/resources/data-loader/TestDoc.pdf", 5),
+        readDocxNative("tests/resources/data-loader/TestDoc.docx", 5, MB, MB),
+        readPptxNative("tests/resources/data-loader/Test presentation.pptx", 5, MB, MB),
+        readMarkupDocument("tests/resources/data-loader/Test.md", 5)
+    ];
+    foreach TextDocument|Error result in results {
+        if result !is Error {
+            test:assertFail("Text longer than the limit should be rejected");
+        }
+        test:assertTrue(result.message().includes("exceeds the maximum of 5 characters"), result.message());
+    }
+}
+
+@test:Config {groups: ["document-loader", "error-handling"]}
+function testTextDataLoaderRejectsFileLargerThanLimit() {
+    string pdfPath = "tests/resources/data-loader/TestDoc.pdf";
+    Error? result = checkFileSize(pdfPath, 10);
+    if result !is Error {
+        test:assertFail("A file larger than the limit should be rejected");
+    }
+    test:assertTrue(result.message().includes("exceeds the maximum of 10 bytes"), result.message());
+    test:assertEquals(checkFileSize(pdfPath, textDataLoaderLimits.maxFileSize), ());
+}
+
+const MB = 1024 * 1024;
+
+@test:Config {groups: ["document-loader", "error-handling", "docx", "pptx"]}
+function testTextDataLoaderRejectsOoxmlEntryLargerThanLimit() {
+    (TextDocument|Error)[] results = [
+        readDocxNative("tests/resources/data-loader/TestDoc.docx", MB, 100, MB),
+        readPptxNative("tests/resources/data-loader/Test presentation.pptx", MB, 100, MB)
+    ];
+    foreach TextDocument|Error result in results {
+        if result !is Error {
+            test:assertFail("An entry that expands past the limit should be rejected");
+        }
+        test:assertTrue(result.message().includes("expands to more than 100 bytes, the maximum set by " +
+                "'textDataLoaderLimits.maxEntrySize'"), result.message());
+    }
+}
+
+@test:Config {groups: ["document-loader", "error-handling", "docx"]}
+function testTextDataLoaderRejectsOoxmlExpandingPastLimit() {
+    TextDocument|Error result = readDocxNative("tests/resources/data-loader/TestDoc.docx", MB, MB, 1000);
+    if result !is Error {
+        test:assertFail("A document whose entries together expand past the limit should be rejected");
+    }
+    test:assertTrue(result.message().includes("expands to more than 1000 bytes, the maximum set by " +
+            "'textDataLoaderLimits.maxExpandedSize'"), result.message());
+}

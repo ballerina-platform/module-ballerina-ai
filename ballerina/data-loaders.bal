@@ -18,6 +18,24 @@ import ballerina/file;
 import ballerina/io;
 import ballerina/jballerina.java;
 
+# Limits that bound the memory `TextDataLoader` uses to load one file. A file that passes a limit is rejected with
+# an `ai:Error`, so that a small document cannot expand until it exhausts the memory of the process.
+#
+# + maxFileSize - The largest file, in bytes, that is loaded
+# + maxContentLength - The most characters of text extracted from a file
+# + maxEntrySize - The most bytes one entry of a DOCX or PPTX file may expand to. POI holds an expanded entry in
+# memory, needing several times its size, before any text is extracted
+# + maxExpandedSize - The most bytes all entries of a DOCX or PPTX file together may expand to
+public type TextDataLoaderLimits record {|
+    int maxFileSize = 100 * 1024 * 1024;
+    int maxContentLength = 10000000;
+    int maxEntrySize = 50 * 1024 * 1024;
+    int maxExpandedSize = 100 * 1024 * 1024;
+|};
+
+# The limits `TextDataLoader` applies to every file it loads.
+configurable TextDataLoaderLimits textDataLoaderLimits = {};
+
 # Represents a data loader that can load documents from various sources.
 public type DataLoader isolated object {
     # Loads documents from a source.
@@ -63,19 +81,21 @@ isolated function loadDocument(string path) returns Document|Error {
         string extension = getFileExtension(path);
         return error Error(string `Unsupported file type: ${extension}`);
     }
+    TextDataLoaderLimits {maxFileSize, maxContentLength, maxEntrySize, maxExpandedSize} = textDataLoaderLimits;
+    check checkFileSize(path, maxFileSize);
 
     match fileType {
         HTML|HTM|MARKDOWN => {
-            return readMarkupDocument(path);
+            return readMarkupDocument(path, maxContentLength);
         }
         PDF => {
-            return readPdfNative(path);
+            return readPdfNative(path, maxContentLength);
         }
         DOCX => {
-            return readDocxNative(path);
+            return readDocxNative(path, maxContentLength, maxEntrySize, maxExpandedSize);
         }
         PPTX => {
-            return readPptxNative(path);
+            return readPptxNative(path, maxContentLength, maxEntrySize, maxExpandedSize);
         }
     }
     return error Error("Unexpected error in file type processing");
@@ -113,11 +133,15 @@ isolated function getFileExtension(string path) returns string {
     return fileName.substring(lastDotIndex + 1).toLowerAscii();
 }
 
-isolated function readMarkupDocument(string filePath) returns TextDocument|Error {
+isolated function readMarkupDocument(string filePath, int maxContentLength) returns TextDocument|Error {
     do {
         string fileName = check file:basename(filePath);
         file:MetaData meta = check file:getMetaData(filePath);
         string content = check io:fileReadString(filePath);
+        if content.length() > maxContentLength {
+            return error Error(string `Text in document '${fileName}' exceeds the maximum of ${
+                maxContentLength} characters set by 'textDataLoaderLimits.maxContentLength'`);
+        }
         Metadata metadata = {fileName, modifiedAt: meta.modifiedTime, fileSize: <decimal>meta.size};
         return {content, metadata};
     } on fail error e {
@@ -125,17 +149,30 @@ isolated function readMarkupDocument(string filePath) returns TextDocument|Error
     }
 }
 
-isolated function readPdfNative(string path) returns TextDocument|Error = @java:Method {
+isolated function checkFileSize(string path, int maxFileSize) returns Error? {
+    file:MetaData|error meta = file:getMetaData(path);
+    if meta is error {
+        return error Error(string `Failed to read the size of file '${path}': ${meta.message()}`, meta);
+    }
+    if meta.size > maxFileSize {
+        return error Error(string `File '${path}' is ${meta.size} bytes, which exceeds the maximum of ${
+            maxFileSize} bytes set by 'textDataLoaderLimits.maxFileSize'`);
+    }
+}
+
+isolated function readPdfNative(string path, int maxContentLength) returns TextDocument|Error = @java:Method {
     'class: "io.ballerina.stdlib.ai.TextDataLoader",
     name: "readPdf"
 } external;
 
-isolated function readDocxNative(string path) returns TextDocument|Error = @java:Method {
+isolated function readDocxNative(string path, int maxContentLength, int maxEntrySize, int maxExpandedSize)
+        returns TextDocument|Error = @java:Method {
     'class: "io.ballerina.stdlib.ai.TextDataLoader",
     name: "readDocx"
 } external;
 
-isolated function readPptxNative(string path) returns TextDocument|Error = @java:Method {
+isolated function readPptxNative(string path, int maxContentLength, int maxEntrySize, int maxExpandedSize)
+        returns TextDocument|Error = @java:Method {
     'class: "io.ballerina.stdlib.ai.TextDataLoader",
     name: "readPptx"
 } external;
