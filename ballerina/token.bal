@@ -309,8 +309,10 @@ isolated function getRequiredScope(string|string[]? scopes) returns string[] {
 
 isolated function generateVerifier(int length) returns string|error {
     string out = EMPTY_STRING;
+    int charsetLength = PKCE_CODE_VERIFIER_CHARSET.length();
     foreach int i in 0 ... length - 1 {
-        int idx = check random:createIntInRange(0, PKCE_CODE_VERIFIER_CHARSET.length());
+        // `random:createDecimal` uses SecureRandom, so the verifier cannot be predicted.
+        int idx = <int>float:floor(random:createDecimal() * <float>charsetLength);
         out += PKCE_CODE_VERIFIER_CHARSET.substring(idx, idx + 1);
     }
     return out;
