@@ -4,6 +4,8 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ## [Unreleased]
 
+### Fixed
+- [Use a Secure Random Source for the PKCE Code Verifier](https://github.com/ballerina-platform/ballerina-library/issues/10118)
 
 ## [1.19.0] - 2026-12-21
 

@@ -18,10 +18,10 @@ import ballerina/crypto;
 import ballerina/test;
 
 @test:Config
-function testPkceVerifier() returns error? {
+function testPkceVerifier() {
     map<boolean> seen = {};
     foreach int i in 0 ..< 100 {
-        string verifier = check generateVerifier(64);
+        string verifier = generateVerifier(64);
         test:assertEquals(verifier.length(), 64);
         test:assertTrue(verifier.matches(re `[A-Za-z0-9._~-]+`), string `unexpected characters in ${verifier}`);
         test:assertFalse(seen.hasKey(verifier), "a PKCE verifier was generated twice");
@@ -30,7 +30,21 @@ function testPkceVerifier() returns error? {
 }
 
 @test:Config
-function testPkceChallenge() returns error? {
-    Pkce pkce = check generatePkce();
+function testPkceVerifierUsesWholeCharset() {
+    // 6400 characters from a 66-character set: every character, including the first and the last, must appear.
+    map<boolean> used = {};
+    foreach int i in 0 ..< 100 {
+        foreach string:Char c in generateVerifier(64) {
+            used[c] = true;
+        }
+    }
+    foreach string:Char c in PKCE_CODE_VERIFIER_CHARSET {
+        test:assertTrue(used.hasKey(c), string `character '${c}' was never generated`);
+    }
+}
+
+@test:Config
+function testPkceChallenge() {
+    Pkce pkce = generatePkce();
     test:assertEquals(pkce.challenge, base64UrlEncode(crypto:hashSha256(pkce.verifier.toBytes())));
 }
