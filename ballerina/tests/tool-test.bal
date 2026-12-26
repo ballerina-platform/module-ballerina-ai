@@ -318,3 +318,56 @@ isolated function testToolExecutionWithEmptyQueryRecordParam() returns error? {
     };
     string _ = check getParamEncodedPath(httpGet, parameters);
 }
+
+isolated function getPathParamTool(string path = "/users/{id}/profile") returns HttpTool => {
+    name: "getProfile",
+    path,
+    method: GET,
+    description: "test HTTP GET tool with a path parameter",
+    parameters: {
+        "id": {
+            description: "user id",
+            location: PATH,
+            required: true,
+            schema: {'type: STRING}
+        },
+        "verbose": {
+            description: "verbose output",
+            location: QUERY,
+            schema: {'type: STRING}
+        }
+    }
+};
+
+@test:Config {
+    dataProvider: pathParamInjectionDataProvider
+}
+isolated function testPathParamValuesArePercentEncoded(string id, string expectedPath) returns error? {
+    string path = check getParamEncodedPath(getPathParamTool(), {"id": id, "verbose": "false"});
+    test:assertEquals(path, expectedPath);
+}
+
+isolated function pathParamInjectionDataProvider() returns [string, string][] => [
+    ["alice", "/users/alice/profile?verbose=false"],
+    ["alice#", "/users/alice%23/profile?verbose=false"],
+    ["alice?x=", "/users/alice%3Fx%3D/profile?verbose=false"],
+    ["alice?verbose=true&admin=true", "/users/alice%3Fverbose%3Dtrue%26admin%3Dtrue/profile?verbose=false"],
+    ["alice/settings", "/users/alice%2Fsettings/profile?verbose=false"],
+    ["../../admin/keys", "/users/..%2F..%2Fadmin%2Fkeys/profile?verbose=false"],
+    ["a b+c", "/users/a%20b%2Bc/profile?verbose=false"],
+    ["a.b", "/users/a.b/profile?verbose=false"]
+];
+
+@test:Config
+isolated function testPathParamArrayValuesArePercentEncoded() returns error? {
+    string path = check getParamEncodedPath(getPathParamTool("/users/{id}"), {"id": ["a/b", "c?d"]});
+    test:assertEquals(path, "/users/a%2Fb,c%3Fd");
+}
+
+@test:Config
+isolated function testPathParamDotSegmentsAreRejected() {
+    foreach string id in [".", ".."] {
+        string|error path = getParamEncodedPath(getPathParamTool(), {"id": id});
+        test:assertTrue(path is ToolInvalidInputError, string `expected an error for '${id}', found: ${path is string ? path : ""}`);
+    }
+}
