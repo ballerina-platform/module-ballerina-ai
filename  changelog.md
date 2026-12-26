@@ -6,6 +6,8 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ### Fixed
 - [Fix OpenAPI Specification Generation Failure for `ai:ChatService`](https://github.com/wso2/product-ballerina-integrator/issues/1634)
+- [Fix path parameter values not being percent-encoded in `HttpServiceToolKit`](https://github.com/ballerina-platform/ballerina-library/issues/10120)
+
 
 ## [1.6.0] - 2025-10-23
 
