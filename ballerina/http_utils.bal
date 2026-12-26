@@ -215,26 +215,58 @@ isolated function getPathForQueryParam(map<anydata> queryParam, map<QueryParamEn
 }
 
 isolated function getSimpleStyleParams(string key, json parameterValue) returns string|UnsupportedSerializationError {
+    // Each value is percent-encoded so that it stays inside a single path segment.
+    // The `,` delimiters added by simple-style serialization are left as they are.
     if parameterValue is PrimitiveType {
-        return parameterValue.toString();
+        return getEncodedUri(parameterValue.toString());
     }
-    if parameterValue is PrimitiveType[] {
-        string[] arrayValues = from json param in parameterValue
-            select param.toString();
+    // Arrays and objects are matched as `json[]` and `map<json>` and each member is checked,
+    // so that both read-only and mutable argument values are handled the same way.
+    if parameterValue is json[] {
+        string[] arrayValues = [];
+        foreach json item in parameterValue {
+            if item !is PrimitiveType {
+                return error UnsupportedSerializationError(string `Unsupported value for path paremeter serialization.`, pathParam = key, value = parameterValue);
+            }
+            arrayValues.push(getEncodedUri(item.toString()));
+        }
         return string:'join(",", ...arrayValues);
     }
-    if parameterValue is map<PrimitiveType> {
+    if parameterValue is map<json> {
         string[] arrayValues = [];
-        foreach [string, PrimitiveType] [paramKey, paramValue] in parameterValue.entries() {
-            arrayValues.push(paramKey, paramValue.toString());
+        foreach [string, json] [paramKey, paramValue] in parameterValue.entries() {
+            if paramValue !is PrimitiveType {
+                return error UnsupportedSerializationError(string `Unsupported value for path paremeter serialization.`, pathParam = key, value = parameterValue);
+            }
+            arrayValues.push(getEncodedUri(paramKey), getEncodedUri(paramValue.toString()));
         }
         return string:'join(",", ...arrayValues);
     }
     return error UnsupportedSerializationError(string `Unsupported value for path paremeter serialization.`, pathParam = key, value = parameterValue);
 }
 
-isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) returns string|MissingHttpParameterError|UnsupportedSerializationError {
-    // TODO handle special charactors :/?#[]@!$&'()*+,;=
+# Checks whether an encoded path parameter value could still change the endpoint that is called.
+#
+# An empty value removes the path segment (for example, `/users/{id}` becomes `/users/`).
+# `.` and `..` are not changed by percent-encoding, and some servers and proxies decode `%2F` and
+# `%5C` before they normalize the path, so a `.` or `..` part between those separators is a dot segment.
+#
+# + encodedValue - The percent-encoded path parameter value
+# + return - `true` if the value must be rejected
+isolated function isUnsafePathParamValue(string encodedValue) returns boolean {
+    if encodedValue == "" {
+        return true;
+    }
+    string[] segments = re `%2F|%5C`.split(encodedValue);
+    foreach string segment in segments {
+        if segment == "." || segment == ".." {
+            return true;
+        }
+    }
+    return false;
+}
+
+isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) returns string|ToolInvalidInputError|UnsupportedSerializationError {
     string pathWithParams = tool.path;
     map<ParameterSchema>? parameterSchemas = tool.parameters;
     if parameters !is () && parameterSchemas !is () {
@@ -247,6 +279,11 @@ isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) retu
                 }
                 json parameterValue = parameters.get(paramName);
                 string value = check getSimpleStyleParams(paramName, parameterValue);
+                if isUnsafePathParamValue(value) {
+                    return error ToolInvalidInputError(
+                        string `Invalid path parameter value. A path parameter cannot be empty or contain '.' or '..' segments.`,
+                        path = tool.path, pathParam = paramName, value = parameterValue);
+                }
                 pathWithParams = regexp:replaceAll(re `\{${paramName}\}`, pathWithParams, value);
             } else {
                 if parameters.hasKey(paramName) {
