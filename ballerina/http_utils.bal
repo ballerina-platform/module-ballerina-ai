@@ -215,26 +215,27 @@ isolated function getPathForQueryParam(map<anydata> queryParam, map<QueryParamEn
 }
 
 isolated function getSimpleStyleParams(string key, json parameterValue) returns string|UnsupportedSerializationError {
+    // Each value is percent-encoded so that it stays inside a single path segment.
+    // The `,` delimiters added by simple-style serialization are left as they are.
     if parameterValue is PrimitiveType {
-        return parameterValue.toString();
+        return getEncodedUri(parameterValue.toString());
     }
     if parameterValue is PrimitiveType[] {
         string[] arrayValues = from json param in parameterValue
-            select param.toString();
+            select getEncodedUri(param.toString());
         return string:'join(",", ...arrayValues);
     }
     if parameterValue is map<PrimitiveType> {
         string[] arrayValues = [];
         foreach [string, PrimitiveType] [paramKey, paramValue] in parameterValue.entries() {
-            arrayValues.push(paramKey, paramValue.toString());
+            arrayValues.push(getEncodedUri(paramKey), getEncodedUri(paramValue.toString()));
         }
         return string:'join(",", ...arrayValues);
     }
     return error UnsupportedSerializationError(string `Unsupported value for path paremeter serialization.`, pathParam = key, value = parameterValue);
 }
 
-isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) returns string|MissingHttpParameterError|UnsupportedSerializationError {
-    // TODO handle special charactors :/?#[]@!$&'()*+,;=
+isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) returns string|ToolInvalidInputError|UnsupportedSerializationError {
     string pathWithParams = tool.path;
     map<ParameterSchema>? parameterSchemas = tool.parameters;
     if parameters !is () && parameterSchemas !is () {
@@ -247,6 +248,12 @@ isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) retu
                 }
                 json parameterValue = parameters.get(paramName);
                 string value = check getSimpleStyleParams(paramName, parameterValue);
+                // `.` and `..` are not changed by percent-encoding, but a server or proxy
+                // that normalizes the path would treat them as a move to another path.
+                if value == "." || value == ".." {
+                    return error ToolInvalidInputError(string `Invalid path parameter value. A path parameter cannot be '.' or '..'.`,
+                        path = tool.path, pathParam = paramName, value = parameterValue);
+                }
                 pathWithParams = regexp:replaceAll(re `\{${paramName}\}`, pathWithParams, value);
             } else {
                 if parameters.hasKey(paramName) {
