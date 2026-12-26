@@ -220,8 +220,8 @@ isolated function getSimpleStyleParams(string key, json parameterValue) returns 
     if parameterValue is PrimitiveType {
         return getEncodedUri(parameterValue.toString());
     }
-    // Tool arguments are parsed JSON, so arrays and objects arrive as `json[]` and `map<json>`
-    // even when every member is primitive. Check the members rather than the inherent type.
+    // Arrays and objects are matched as `json[]` and `map<json>` and each member is checked,
+    // so that both read-only and mutable argument values are handled the same way.
     if parameterValue is json[] {
         string[] arrayValues = [];
         foreach json item in parameterValue {
@@ -245,6 +245,27 @@ isolated function getSimpleStyleParams(string key, json parameterValue) returns 
     return error UnsupportedSerializationError(string `Unsupported value for path paremeter serialization.`, pathParam = key, value = parameterValue);
 }
 
+# Checks whether an encoded path parameter value could still change the endpoint that is called.
+#
+# An empty value removes the path segment (for example, `/users/{id}` becomes `/users/`).
+# `.` and `..` are not changed by percent-encoding, and some servers and proxies decode `%2F` and
+# `%5C` before they normalize the path, so a `.` or `..` part between those separators is a dot segment.
+#
+# + encodedValue - The percent-encoded path parameter value
+# + return - `true` if the value must be rejected
+isolated function isUnsafePathParamValue(string encodedValue) returns boolean {
+    if encodedValue == "" {
+        return true;
+    }
+    string[] segments = re `%2F|%5C`.split(encodedValue);
+    foreach string segment in segments {
+        if segment == "." || segment == ".." {
+            return true;
+        }
+    }
+    return false;
+}
+
 isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) returns string|ToolInvalidInputError|UnsupportedSerializationError {
     string pathWithParams = tool.path;
     map<ParameterSchema>? parameterSchemas = tool.parameters;
@@ -258,10 +279,9 @@ isolated function getParamEncodedPath(HttpTool tool, map<json>? parameters) retu
                 }
                 json parameterValue = parameters.get(paramName);
                 string value = check getSimpleStyleParams(paramName, parameterValue);
-                // `.` and `..` are not changed by percent-encoding, but a server or proxy
-                // that normalizes the path would treat them as a move to another path.
-                if value == "." || value == ".." {
-                    return error ToolInvalidInputError(string `Invalid path parameter value. A path parameter cannot be '.' or '..'.`,
+                if isUnsafePathParamValue(value) {
+                    return error ToolInvalidInputError(
+                        string `Invalid path parameter value. A path parameter cannot be empty or contain '.' or '..' segments.`,
                         path = tool.path, pathParam = paramName, value = parameterValue);
                 }
                 pathWithParams = regexp:replaceAll(re `\{${paramName}\}`, pathWithParams, value);
