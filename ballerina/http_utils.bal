@@ -220,14 +220,24 @@ isolated function getSimpleStyleParams(string key, json parameterValue) returns 
     if parameterValue is PrimitiveType {
         return getEncodedUri(parameterValue.toString());
     }
-    if parameterValue is PrimitiveType[] {
-        string[] arrayValues = from json param in parameterValue
-            select getEncodedUri(param.toString());
+    // Tool arguments are parsed JSON, so arrays and objects arrive as `json[]` and `map<json>`
+    // even when every member is primitive. Check the members rather than the inherent type.
+    if parameterValue is json[] {
+        string[] arrayValues = [];
+        foreach json item in parameterValue {
+            if item !is PrimitiveType {
+                return error UnsupportedSerializationError(string `Unsupported value for path paremeter serialization.`, pathParam = key, value = parameterValue);
+            }
+            arrayValues.push(getEncodedUri(item.toString()));
+        }
         return string:'join(",", ...arrayValues);
     }
-    if parameterValue is map<PrimitiveType> {
+    if parameterValue is map<json> {
         string[] arrayValues = [];
-        foreach [string, PrimitiveType] [paramKey, paramValue] in parameterValue.entries() {
+        foreach [string, json] [paramKey, paramValue] in parameterValue.entries() {
+            if paramValue !is PrimitiveType {
+                return error UnsupportedSerializationError(string `Unsupported value for path paremeter serialization.`, pathParam = key, value = parameterValue);
+            }
             arrayValues.push(getEncodedUri(paramKey), getEncodedUri(paramValue.toString()));
         }
         return string:'join(",", ...arrayValues);

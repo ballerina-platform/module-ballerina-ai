@@ -469,3 +469,15 @@ isolated function testPathParamDotSegmentsAreRejected() {
         test:assertTrue(path is ToolInvalidInputError, string `expected an error for '${id}', found: ${path is string ? path : ""}`);
     }
 }
+
+@test:Config
+isolated function testPathParamObjectValuesArePercentEncoded() returns error? {
+    string path = check getParamEncodedPath(getPathParamTool("/users/{id}"), {"id": {"a/b": "c#d"}});
+    test:assertEquals(path, "/users/a%2Fb,c%23d");
+}
+
+@test:Config
+isolated function testPathParamNestedValuesAreRejected() {
+    string|error path = getParamEncodedPath(getPathParamTool("/users/{id}"), {"id": [["nested"]]});
+    test:assertTrue(path is UnsupportedSerializationError);
+}
