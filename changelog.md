@@ -6,6 +6,7 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ### Fixed
 - [Fix `ShortTermMemory` Trimming Separating Tool Results from Their Tool Calls](https://github.com/ballerina-platform/ballerina-library/issues/9723)
+- [Fix path parameter values not being percent-encoded in `HttpServiceToolKit`](https://github.com/ballerina-platform/ballerina-library/issues/10120)
 
 
 ## [1.17.0] - 2026-11-11
