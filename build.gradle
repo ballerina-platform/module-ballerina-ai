@@ -74,18 +74,39 @@ release {
     }
 }
 
-task build {
-    dependsOn(':ai-compiler-plugin:build')
-    dependsOn(':ai-native:build')
-    dependsOn(':ai-ballerina:build')
-    dependsOn(':ai-ballerina-tests:test')
-    dependsOn(':ai-compiler-plugin-tests:test')
+if (tasks.names.contains('build')) {
+    tasks.named('build') {
+        dependsOn(':ai-compiler-plugin:build')
+        dependsOn(':ai-native:build')
+        dependsOn(':ai-ballerina:build')
+        dependsOn(':ai-ballerina-tests:test')
+        dependsOn(':ai-compiler-plugin-tests:test')
+
+    }
+} else {
+    tasks.register('build') {
+        dependsOn(':ai-compiler-plugin:build')
+        dependsOn(':ai-native:build')
+        dependsOn(':ai-ballerina:build')
+        dependsOn(':ai-ballerina-tests:test')
+        dependsOn(':ai-compiler-plugin-tests:test')
+
+    }
 }
 
 subprojects {
     configurations {
         jbalTools
         ballerinaStdLibs
+    }
+
+    // Fix GHSA-72hv-8253-57qq vulnerability from multiple Jackson packages
+    // Fix CVE-2026-71497 (XSS via malformed input) from the jsoup transitive dependency of Tika
+    configurations.all {
+        resolutionStrategy.force(
+            "com.fasterxml.jackson.core:jackson-core:$jacksonCoreVersion",
+            "org.jsoup:jsoup:$jsoupVersion"
+        )
     }
 
     dependencies {
@@ -96,6 +117,7 @@ subprojects {
 
         /* Standard libraries */
         ballerinaStdLibs "io.ballerina.stdlib:auth-ballerina:${stdlibAuthVersion}"
+        ballerinaStdLibs "io.ballerina.stdlib:random-ballerina:${stdlibRandomVersion}"
         ballerinaStdLibs "io.ballerina.stdlib:cache-ballerina:${stdlibCacheVersion}"
         ballerinaStdLibs "io.ballerina.stdlib:constraint-ballerina:${stdlibConstraintVersion}"
         ballerinaStdLibs "io.ballerina.stdlib:crypto-ballerina:${stdlibCryptoVersion}"
@@ -110,7 +132,7 @@ subprojects {
         ballerinaStdLibs "io.ballerina.stdlib:task-ballerina:${stdlibTaskVersion}"
         ballerinaStdLibs "io.ballerina.stdlib:time-ballerina:${stdlibTimeVersion}"
         ballerinaStdLibs "io.ballerina.stdlib:url-ballerina:${stdlibUrlVersion}"
-        ballerinaStdLibs "io.ballerina.stdlib:yaml-ballerina:${stdlibYamlVersion}"
+        ballerinaStdLibs "io.ballerina.lib:data.yaml-ballerina:${stdlibDataYamlVersion}"
         ballerinaStdLibs "io.ballerina.lib:data.xmldata-ballerina:${stdlibDataXmldataVersion}"
         ballerinaStdLibs "io.ballerina.stdlib:uuid-ballerina:${stdlibUuidVersion}"
         ballerinaStdLibs "io.ballerina.stdlib:mcp-ballerina:${stdlibMcpVersion}"

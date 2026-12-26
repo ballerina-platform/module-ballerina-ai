@@ -34,10 +34,29 @@ public enum DiagnosticMessage {
     ERROR_105("Agent must be marked as 'final'."),
     ERROR_106("the function ''{0}'' has a parameter ''{1}'' of type `ai:Context`." +
             "`ai:Context` is only allowed as the first parameter in the tool."),
+    ERROR_109("Invalid auth configuration: `AgentIdAuthConfig` type is not " +
+            "supported; expected `Scopes` type"),
+    ERROR_110("Invalid auth configuration: `Scopes` type is not " +
+            "supported; expected `AgentIdAuthConfig` type"),
+    ERROR_111("the `requiresApproval` predicate for the tool ''{0}'' must have the same parameter " +
+            "signature as the tool and return `boolean`."),
     WARNING_107("unable to determine a valid port from the expression ''{0}''." +
             " Default port ''{1}'' will be used as the server port in the generated OpenAPI specification."),
     WARNING_108("unable to determine a valid port for the 'ai:ChatService'." +
-            " Default port ''{1}'' will be used as the server port in the generated OpenAPI specification.");
+            " Default port ''{0}'' will be used as the server port in the generated OpenAPI specification."),
+    WARNING_112("the current Ballerina version does not support exporting endpoints of AI agent services." +
+            " Use Ballerina 2201.13.6 or above."),
+    ERROR_113("a service attached to an `ai:Listener` must declare a `post chat` resource."),
+    ERROR_114("the resource ''{0}'' declares {1} parameter(s). Only the payload, optionally followed by an " +
+            "`http:Headers` parameter, is supported."),
+    ERROR_115("the resource ''{0}'' must annotate its first parameter with `@http:Payload`."),
+    ERROR_116("the resource ''{0}'' must declare its second parameter as `http:Headers`, found ''{1}''."),
+    ERROR_117("the resource ''{0}'' is not supported in `ai:Listener`, which only serves `post chat` and " +
+            "`post decision`. Attach any other resource to an `http:Service` on an `http:Listener` instead."),
+    ERROR_118("the resource ''{0}'' must accept an `ai:{1}` value in its payload parameter, but declares it " +
+            "as ''{2}''."),
+    ERROR_119("the resource ''{0}'' must return a value assignable to `ai:ChatRespMessage|error`, but " +
+            "declares its return type as ''{1}''.");
 
     private final String message;
 

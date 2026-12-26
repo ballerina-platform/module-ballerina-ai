@@ -81,6 +81,13 @@ isolated client distinct class MockLlm {
         }
         ai:Prompt|string? lastMessageContent = lastMessage.content;
         string query = getChatMessageStringContent(lastMessageContent ?: "");
+        if query.includes("Select only the tools required to complete the task and return them as a JSON array of tool names:") {
+            // Emulate dynamic tool loading: match the above query with the modified tool prompt from the agent implementation
+            lock {
+                toolLoadedDynamicaly = true;
+            }
+            return {role: ai:ASSISTANT, content: string `["sum"]`};
+        }
         if query.includes("Greet") {
             return {role: ai:ASSISTANT, content: "Hey John! Welcome to Ballerina!"};
         }
@@ -90,6 +97,48 @@ isolated client distinct class MockLlm {
         if query.includes("Answer is:") {
             return {role: ai:ASSISTANT, content: getAnswer(query)};
         }
+        // Structured-output scenarios: the agent exposes an internal final-answer tool carrying the expected JSON
+        // schema, so the model delivers its answer as a structured tool call. For an object return type the
+        // arguments are the value directly; for non-object types they are wrapped in a synthetic `result` field.
+        if query.includes("conflicting results tool") {
+            if !tools.some(tool => tool.name == "__ballerina_ai_structured_result__")
+                    || !tools.some(tool => tool.name == "getResults") {
+                return error ai:LlmError("Structured-output and user-defined tools were not both exposed");
+            }
+            ai:FunctionCall functionCall =
+                {name: "__ballerina_ai_structured_result__",
+                arguments: {city: "Colombo", temperature: 32, condition: "Sunny"}};
+            return {role: ai:ASSISTANT, toolCalls: [functionCall]};
+        }
+        if query.includes("weather report") {
+            if !tools.some(tool => tool.name == "__ballerina_ai_structured_result__") {
+                return error ai:LlmError("Structured-output tool was not exposed");
+            }
+            ai:FunctionCall functionCall =
+                {name: "__ballerina_ai_structured_result__",
+                arguments: {city: "Colombo", temperature: 32, condition: "Sunny"}};
+            return {role: ai:ASSISTANT, toolCalls: [functionCall]};
+        }
+        if query.includes("lucky number") {
+            if !tools.some(tool => tool.name == "__ballerina_ai_structured_result__") {
+                return error ai:LlmError("Structured-output tool was not exposed");
+            }
+            ai:FunctionCall functionCall = {name: "__ballerina_ai_structured_result__", arguments: {result: 7}};
+            return {role: ai:ASSISTANT, toolCalls: [functionCall]};
+        }
+        if query.includes("fenced json") {
+            // Fallback path: the model replies with plain content (wrapped in Markdown code fences)
+            // instead of calling the final-answer tool, exercising fence-stripping during parsing.
+            return {
+                role: ai:ASSISTANT,
+                content: string `${"```"}json
+{"city": "Kandy", "temperature": 25, "condition": "Cloudy"}
+${"```"}`
+            };
+        }
+        if query.includes("garbled weather") {
+            return {role: ai:ASSISTANT, content: "the weather is nice today, no json here"};
+        }
         if query.toLowerAscii().includes("mail") {
             ai:FunctionCall functionCall = {name: "getEmails"};
             return {role: ai:ASSISTANT, toolCalls: [functionCall]};
@@ -98,6 +147,12 @@ isolated client distinct class MockLlm {
             regexp:Span? span = re `'.*'`.find(query);
             string searchQuery = span is () ? "No search query" : span.substring();
             ai:FunctionCall functionCall = {name: "searchImage", arguments: {searchQuery}};
+            return {role: ai:ASSISTANT, toolCalls: [functionCall]};
+        }
+        if query.toLowerAscii().includes("video") {
+            regexp:Span? span = re `'.*'`.find(query);
+            string searchQuery = span is () ? "No search query" : span.substring();
+            ai:FunctionCall functionCall = {name: "searchVideo", arguments: {searchQuery}};
             return {role: ai:ASSISTANT, toolCalls: [functionCall]};
         }
         if query.toLowerAscii().includes("search") {
@@ -147,14 +202,33 @@ isolated function getChatMessageStringContent(ai:Prompt|string prompt) returns s
 final MockLlm model = new;
 final ai:Agent agent = check new (model = model,
     systemPrompt = {role: "Math tutor", instructions: "Help the students with their questions."},
-    tools = [sum, mutiply, new SearchToolKit(), getEmails]
+    tools = [sum, mutiply, new SearchToolKit(), getEmails],
+    verbose = true
+);
+
+final ai:Agent dynamicToolLoadingAgent = check new (model = model,
+    systemPrompt = {role: "Math tutor", instructions: "Help the students with their questions."},
+    tools = [sum],
+    toolLoadingStrategy = ai:LLM_FILTER
+);
+
+final ai:Agent agentWithMaxIter1 = check new (model = model, maxIter = 1,
+    systemPrompt = {role: "Math tutor", instructions: "Help the students with their questions."},
+    tools = [new SearchToolKit()],
+    verbose = true
+);
+
+final ai:Agent agentWithInferToolCount = check new (model = model,
+    systemPrompt = {role: "Math tutor", instructions: "Help the students with their questions."},
+    tools = [new SearchToolKit()],
+    verbose = true
 );
 
 isolated class SearchToolKit {
     *ai:BaseToolKit;
 
     public isolated function getTools() returns ai:ToolConfig[] {
-        return ai:getToolConfigs([self.searchDoc, self.searchImage]);
+        return ai:getToolConfigs([self.searchDoc, self.searchImage, self.searchVideo]);
     }
 
     @ai:AgentTool
@@ -170,5 +244,16 @@ isolated class SearchToolKit {
             return string `Answer is: ${imageUrl}`;
         }
         return string `Answer is: No image found for query ${searchQuery}`;
+    }
+
+    @ai:AgentTool
+    isolated function searchVideo(ai:Context ctx, string searchQuery, map<string>? properties = ())
+        returns string|error {
+        ctx.set("isVideoSearchToolExecuted", true);
+        if ctx.hasKey("videoUrl") {
+            string videoUrl = check ctx.getWithType("videoUrl");
+            return string `Answer is: ${videoUrl}`;
+        }
+        return string `Answer is: No video found for query ${searchQuery}`;
     }
 }
