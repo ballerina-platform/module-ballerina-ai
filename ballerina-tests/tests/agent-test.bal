@@ -38,16 +38,22 @@ function testAgentToolExecution() returns error? {
 @test:Config
 function testAgentToolExecutionWithContext() returns error? {
     string imageUrl = "https://ballerina.io/images/ballerina.png";
-    
     ai:Context ctx = new;
     ctx.set("imageUrl", imageUrl);
     ctx.set("isImageSearchToolExecuted", false);
 
     string result = check agent.run("Search for a 'ballerina' image", context = ctx);
     test:assertEquals(result, string `Answer is: ${imageUrl}`);
-
     boolean isImageSearchToolExecuted = check ctx.getWithType("isImageSearchToolExecuted");
     test:assertTrue(isImageSearchToolExecuted);
+
+    string videoUrl = "https://ballerina.io/video/ballerina.mp4";
+    ctx.set("videoUrl", videoUrl);
+    ctx.set("isVideoSearchToolExecuted", false);
+    result = check agent.run("Search for a 'ballerina' video", context = ctx);
+    boolean isVideoSearchToolExecuted = check ctx.getWithType("isVideoSearchToolExecuted");
+    test:assertTrue(isVideoSearchToolExecuted);
+    test:assertEquals(result, string `Answer is: ${videoUrl}`);
 }
 
 @test:Config {
@@ -56,4 +62,31 @@ function testAgentToolExecutionWithContext() returns error? {
 function testAgentToolExecutionforMcpServer() returns error? {
     string result = check agent.run("I'm John. Greet me once");
     test:assertEquals(result, "Hey John! Welcome to Ballerina!");
+}
+
+isolated boolean toolLoadedDynamicaly = false;
+
+@test:Config
+function testAgentWithDynamicToolLoadingConfig() returns error? {
+    string result = check dynamicToolLoadingAgent.run("What is the sum of the following numbers 78 90 45 23 8?");
+    test:assertEquals(result, "Answer is: 244");
+    lock {
+        test:assertTrue(toolLoadedDynamicaly);
+    }
+}
+
+@test:Config
+function testAgentWithMaxIterConfiguration() returns error? {
+    string imageUrl = "https://ballerina.io/images/ballerina.png";
+    ai:Context ctx = new;
+    ctx.set("imageUrl", imageUrl);
+    ctx.set("isImageSearchToolExecuted", false);
+
+    string|error result = agentWithMaxIter1.run("Search for a 'ballerina' image", context = ctx);
+    test:assertTrue(result is ai:MaxIterationExceededError);
+
+    string response = check agentWithInferToolCount.run("Search for a 'ballerina' image", context = ctx);
+    test:assertEquals(response, string `Answer is: ${imageUrl}`);
+    boolean isImageSearchToolExecuted = check ctx.getWithType("isImageSearchToolExecuted");
+    test:assertTrue(isImageSearchToolExecuted);
 }

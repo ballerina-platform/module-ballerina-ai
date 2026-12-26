@@ -1,6 +1,9 @@
 # Ballerina AI Library
 
-[![Build](https://github.com/ballerina-platform/module-ballerina-ai/workflows/CI/badge.svg)](https://github.com/ballerina-platform/module-ballerina-ai/actions?query=workflow%3ACI)
+[![Build](https://github.com/ballerina-platform/module-ballerina-ai/actions/workflows/build-timestamped-master.yml/badge.svg?branch=main)](https://github.com/ballerina-platform/module-ballerina-ai/actions/workflows/build-timestamped-master.yml)
+[![codecov](https://codecov.io/gh/ballerina-platform/module-ballerina-ai/branch/master/graph/badge.svg)](https://codecov.io/gh/ballerina-platform/module-ballerina-ai)
+[![Security Scan](https://github.com/ballerina-platform/module-ballerina-ai/actions/workflows/security-scan.yml/badge.svg)](https://github.com/ballerina-platform/module-ballerina-ai/actions/workflows/security-scan.yml)
+[![GraalVM Check](https://github.com/ballerina-platform/module-ballerina-ai/actions/workflows/build-with-bal-test-graalvm.yml/badge.svg)](https://github.com/ballerina-platform/module-ballerina-ai/actions/workflows/build-with-bal-test-graalvm.yml)
 [![GitHub Last Commit](https://img.shields.io/github/last-commit/ballerina-platform/module-ballerina-ai.svg)](https://github.com/ballerina-platform/module-ballerina-ai/commits/master)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
@@ -19,7 +22,7 @@ This repository only contains the source code for the module.
 
 ### Prerequisites
 
-1. Download and install Java SE Development Kit (JDK) version 21 (from one of the following locations).
+1. Download and install Java SE Development Kit (JDK) version 25 (from one of the following locations).
 
    - [Oracle](https://www.oracle.com/java/technologies/downloads/)
    - [OpenJDK](https://adoptium.net/)

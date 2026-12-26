@@ -18,16 +18,22 @@
 
 package io.ballerina.stdlib.ai.plugin;
 
+import io.ballerina.compiler.api.ModuleID;
 import io.ballerina.compiler.api.symbols.AnnotationSymbol;
 import io.ballerina.compiler.api.symbols.FunctionSymbol;
 import io.ballerina.compiler.api.symbols.FunctionTypeSymbol;
+import io.ballerina.compiler.api.symbols.ModuleSymbol;
 import io.ballerina.compiler.api.symbols.ParameterSymbol;
 import io.ballerina.compiler.api.symbols.Symbol;
 import io.ballerina.compiler.api.symbols.SymbolKind;
+import io.ballerina.compiler.api.symbols.TypeDescKind;
+import io.ballerina.compiler.api.symbols.TypeReferenceTypeSymbol;
 import io.ballerina.compiler.api.symbols.TypeSymbol;
+import io.ballerina.compiler.api.symbols.UnionTypeSymbol;
 import io.ballerina.compiler.syntax.tree.AnnotationNode;
 import io.ballerina.compiler.syntax.tree.ExpressionNode;
 import io.ballerina.compiler.syntax.tree.FunctionDefinitionNode;
+import io.ballerina.compiler.syntax.tree.MappingConstructorExpressionNode;
 import io.ballerina.compiler.syntax.tree.MappingFieldNode;
 import io.ballerina.compiler.syntax.tree.NodeFactory;
 import io.ballerina.compiler.syntax.tree.NodeParser;
@@ -49,10 +55,15 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
+import static io.ballerina.stdlib.ai.plugin.ToolAnnotationConfig.AUTH;
 import static io.ballerina.stdlib.ai.plugin.ToolAnnotationConfig.DESCRIPTION_FIELD_NAME;
 import static io.ballerina.stdlib.ai.plugin.ToolAnnotationConfig.NAME_FIELD_NAME;
 import static io.ballerina.stdlib.ai.plugin.ToolAnnotationConfig.PARAMETERS_FIELD_NAME;
+import static io.ballerina.stdlib.ai.plugin.ToolAnnotationConfig.REQUIRES_APPROVAL_FIELD_NAME;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.CONTEXT_PARAM_MUST_BE_FIRST;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_AGENT_ID_AUTH_CONFIG;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_APPROVAL_PREDICATE_SIGNATURE;
+import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_AUTH_CONFIG;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.INVALID_RETURN_TYPE_IN_TOOL;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.PARAMETER_IS_NOT_A_SUBTYPE_OF_ANYDATA;
 import static io.ballerina.stdlib.ai.plugin.diagnostics.CompilationDiagnostic.UNABLE_TO_GENERATE_SCHEMA_FOR_FUNCTION;
@@ -93,16 +104,19 @@ class ToolAnnotationAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisConte
             return;
         }
 
-        Location functionLocation = functionSymbol.get().getLocation()
+        FunctionSymbol function = functionSymbol.get();
+        Location functionLocation = function.getLocation()
                 .orElse(functionDefinitionNode.get().location());
         if (!hasValidParameterTypes(functionSymbol.get(), functionLocation)
                 || !hasValidateReturnType(functionSymbol.get(), functionLocation)) {
             return;
         }
+        validateRequiresApproval(toolAnnotationNode, function);
         if (hasSpreadAnnotationFieldValue(toolAnnotationNode)) {
             return;
         }
-        ToolAnnotationConfig config = createAnnotationConfig(toolAnnotationNode, functionDefinitionNode.get());
+        ToolAnnotationConfig config = createAnnotationConfig(toolAnnotationNode,
+                functionDefinitionNode.get(), isMcpFunction(function));
         addToModifierContext(context, toolAnnotationNode, config);
     }
 
@@ -110,6 +124,50 @@ class ToolAnnotationAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisConte
         return toolAnnotationNode.annotValue().isPresent()
                 && toolAnnotationNode.annotValue().get().fields().size() == 1
                 && toolAnnotationNode.annotValue().get().fields().get(0).kind() == SyntaxKind.SPREAD_FIELD;
+    }
+
+    private boolean isMcpFunction(FunctionSymbol functionSymbol) {
+        // check return type
+        Optional<TypeSymbol> returnTypeDesc =
+                functionSymbol.typeDescriptor().returnTypeDescriptor();
+        if (returnTypeDesc.isPresent()) {
+            TypeSymbol returnType = returnTypeDesc.get();
+            if (returnType instanceof UnionTypeSymbol union) {
+                for (TypeSymbol member : union.memberTypeDescriptors()) {
+                    if (member instanceof TypeReferenceTypeSymbol ref &&
+                            isMcpType(ref, "CallToolResult")) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // check params
+        Optional<List<ParameterSymbol>> params =
+                functionSymbol.typeDescriptor().params();
+        if (params.isPresent()) {
+            for (ParameterSymbol param : params.get()) {
+                TypeSymbol type = param.typeDescriptor();
+                if (type instanceof TypeReferenceTypeSymbol ref &&
+                        isMcpType(ref, "CallToolParams")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isMcpType(TypeReferenceTypeSymbol ref, String expectedType) {
+        Optional<ModuleSymbol> module = ref.getModule();
+        if (module.isEmpty()) {
+            return false;
+        }
+        ModuleID id = module.get().id();
+        boolean isMcpModule = id.orgName().equals("ballerina") &&
+                id.moduleName().equals("mcp");
+        boolean isExpectedType = ref.getName().isPresent() &&
+                ref.getName().get().equals(expectedType);
+        return isMcpModule && isExpectedType;
     }
 
     private boolean hasValidateReturnType(FunctionSymbol functionSymbol, Location functionLocation) {
@@ -171,6 +229,80 @@ class ToolAnnotationAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisConte
         return allAnydata && !hasXml;
     }
 
+    // Validates a function-valued `requiresApproval` predicate: it must have the same parameter
+    // signature as the tool it gates (same names and types, since arguments bind by name) and
+    // return `boolean`. A predicate that declares an `ai:Context` parameter has an extra parameter
+    // the tool does not, so it too fails this signature check. A `boolean` value needs no validation.
+    private void validateRequiresApproval(AnnotationNode annotationNode, FunctionSymbol toolFunction) {
+        if (annotationNode.annotValue().isEmpty()) {
+            return;
+        }
+        Map<String, ExpressionNode> fieldValues = extractFieldValues(annotationNode.annotValue().get().fields());
+        ExpressionNode approvalExpr = fieldValues.get(REQUIRES_APPROVAL_FIELD_NAME);
+        if (approvalExpr == null) {
+            return;
+        }
+        FunctionTypeSymbol predicateType = resolvePredicateType(approvalExpr);
+        if (predicateType == null) {
+            // Not a function value (e.g. a `boolean`), or the type could not be resolved.
+            return;
+        }
+        List<ParameterSymbol> predicateParams = new ArrayList<>(predicateType.params().orElse(List.of()));
+        if (!predicateReturnsBoolean(predicateType) || !predicateParamsMatchTool(predicateParams, toolFunction)) {
+            reportDiagnostic(CompilationDiagnostic.getDiagnostic(INVALID_APPROVAL_PREDICATE_SIGNATURE,
+                    approvalExpr.location(), toolFunction.getName().orElse("unknownFunction")));
+        }
+    }
+
+    // Resolves the `FunctionTypeSymbol` of a `requiresApproval` value, or `null` if it is not a
+    // function (a `boolean`) or cannot be resolved. A named function reference resolves through its
+    // symbol; an inline function expression falls back to the expression's type.
+    private FunctionTypeSymbol resolvePredicateType(ExpressionNode approvalExpr) {
+        Optional<Symbol> symbol = context.semanticModel().symbol(approvalExpr);
+        if (symbol.isPresent() && symbol.get() instanceof FunctionSymbol functionSymbol) {
+            return functionSymbol.typeDescriptor();
+        }
+        Optional<TypeSymbol> approvalType = context.semanticModel().type(approvalExpr);
+        if (approvalType.isEmpty()) {
+            return null;
+        }
+        TypeSymbol type = approvalType.get();
+        if (type instanceof TypeReferenceTypeSymbol ref) {
+            type = ref.typeDescriptor();
+        }
+        return type instanceof FunctionTypeSymbol predicateType ? predicateType : null;
+    }
+
+    private boolean predicateReturnsBoolean(FunctionTypeSymbol predicateType) {
+        Optional<TypeSymbol> returnType = predicateType.returnTypeDescriptor();
+        return returnType.isPresent() && returnType.get().typeKind() == TypeDescKind.BOOLEAN;
+    }
+
+    private boolean predicateParamsMatchTool(List<ParameterSymbol> predicateParams, FunctionSymbol toolFunction) {
+        List<ParameterSymbol> toolParams = new ArrayList<>(toolFunction.typeDescriptor().params().orElse(List.of()));
+        // The tool may take a leading ai:Context; the predicate mirrors only its business parameters.
+        if (!toolParams.isEmpty() && Utils.isAiContextType(toolParams.getFirst().typeDescriptor(), this.context)) {
+            toolParams.removeFirst();
+        }
+        if (predicateParams.size() != toolParams.size()) {
+            return false;
+        }
+        for (int i = 0; i < predicateParams.size(); i++) {
+            ParameterSymbol predicateParam = predicateParams.get(i);
+            ParameterSymbol toolParam = toolParams.get(i);
+            // Arguments bind by name at runtime, so parameter names must match, not just types.
+            if (!predicateParam.getName().equals(toolParam.getName())) {
+                return false;
+            }
+            TypeSymbol predicateParamType = predicateParam.typeDescriptor();
+            TypeSymbol toolParamType = toolParam.typeDescriptor();
+            if (!predicateParamType.subtypeOf(toolParamType) || !toolParamType.subtypeOf(predicateParamType)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void reportDiagnostic(Diagnostic diagnostic) {
         this.context.reportDiagnostic(diagnostic);
     }
@@ -193,7 +325,8 @@ class ToolAnnotationAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisConte
     }
 
     private ToolAnnotationConfig createAnnotationConfig(AnnotationNode annotationNode,
-                                                        FunctionDefinitionNode functionDefinitionNode) {
+                                                        FunctionDefinitionNode functionDefinitionNode,
+                                                        boolean isMcp) {
         @SuppressWarnings("OptionalGetWithoutIsPresent") // is present already check in perform method
         FunctionSymbol functionSymbol = getFunctionSymbol(functionDefinitionNode).get();
         String functionName = functionSymbol.getName().orElse("unknownFunction");
@@ -208,7 +341,30 @@ class ToolAnnotationAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisConte
         String parameters = fieldValues.containsKey(PARAMETERS_FIELD_NAME)
                 ? fieldValues.get(PARAMETERS_FIELD_NAME).toSourceCode()
                 : getParameterSchema(functionSymbol, functionDefinitionNode.location());
-        return new ToolAnnotationConfig(name, description, parameters);
+        String authString = null;
+        if (fieldValues.containsKey(AUTH)) {
+            ExpressionNode auth = fieldValues.get(AUTH);
+            validateAuthConfig(auth, isMcp);
+            authString = auth.toSourceCode();
+        }
+        String auth = authString;
+        return new ToolAnnotationConfig(name, description, parameters, auth);
+    }
+
+    private void validateAuthConfig(ExpressionNode expressionNode, boolean isMcp) {
+        if (!(expressionNode instanceof MappingConstructorExpressionNode mapping)) {
+            return;
+        }
+        SeparatedNodeList<MappingFieldNode> configs = mapping.fields();
+        if (isMcp && configs.size() != 1) {
+            Diagnostic diagnostic = CompilationDiagnostic.getDiagnostic(INVALID_AUTH_CONFIG,
+                    expressionNode.location());
+            reportDiagnostic(diagnostic);
+        } else if (!isMcp && configs.size() == 1) {
+            Diagnostic diagnostic = CompilationDiagnostic.getDiagnostic(INVALID_AGENT_ID_AUTH_CONFIG,
+                    expressionNode.location());
+            reportDiagnostic(diagnostic);
+        }
     }
 
     private Map<String, ExpressionNode> extractFieldValues(SeparatedNodeList<MappingFieldNode> fields) {
@@ -225,7 +381,7 @@ class ToolAnnotationAnalysisTask implements AnalysisTask<SyntaxNodeAnalysisConte
     private String getParameterSchema(FunctionSymbol functionSymbol, Location alternativeFunctionLocation) {
         try {
             return SchemaUtils.getParameterSchema(functionSymbol, this.context);
-        } catch (Exception e) {
+        } catch (SchemaGenerationException e) {
             Diagnostic diagnostic = CompilationDiagnostic.getDiagnostic(UNABLE_TO_GENERATE_SCHEMA_FOR_FUNCTION,
                     functionSymbol.getLocation().orElse(alternativeFunctionLocation),
                     functionSymbol.getName().orElse("unknownFunction"));

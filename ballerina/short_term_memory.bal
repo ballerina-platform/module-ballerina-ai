@@ -58,21 +58,28 @@ type OverflowHandlerFunction isolated function (
 
 type OverflowHandler TrimOverflowHandlerConfiguration|OverflowHandlerFunction;
 
-# Represents short-term memory for agents.
+# Represents short-term memory for agents. Persists both the conversation history and
+# human-in-the-loop pause checkpoints in its configured `ShortTermMemoryStore`, so a single
+# store durably serves both concerns.
 public isolated class ShortTermMemory {
     *Memory;
 
     private final OverflowHandler overflowHandler;
-    // This should be final, but is not final intentionally, to enforce using locks.
-    private ShortTermMemoryStore store;
+    // Where both conversation messages and human-in-the-loop pause checkpoints live. `final`
+    // because it is assigned once at init and never rebound; the message operations still take a
+    // `lock` on `self` to keep their read-modify-write sequences atomic, while the checkpoint
+    // operations delegate straight to the store, which does its own internal synchronization.
+    private final ShortTermMemoryStore store;
 
     # Initializes short-term memory with an optional store and overflow configuration.
-    # 
-    # + store - The memory store to use; if not provided, an in-memory store is used
+    #
+    # + store - The memory store to use; if not provided, an in-memory store is used. The same
+    # store persists both the conversation history and human-in-the-loop pause checkpoints, so a
+    # store with a durable backend makes both durable.
     # + overflowConfiguration - The strategy to handle overflow; if not provided, trimming is used
     # + return - nil on success, or an `ai:MemoryError` error if the initialization fails
-    public isolated function init(ShortTermMemoryStore? store = (), 
-                                  OverflowHandlerConfiguration overflowConfiguration = <TrimOverflowHandlerConfiguration> {}) 
+    public isolated function init(ShortTermMemoryStore? store = (),
+                                  OverflowHandlerConfiguration overflowConfiguration = <TrimOverflowHandlerConfiguration> {})
                             returns MemoryError? {
         do {
             self.store = store ?: check new InMemoryShortTermMemoryStore();
@@ -104,33 +111,116 @@ public isolated class ShortTermMemory {
         }
     }
 
-    # Adds a chat message to the memory, handling overflow as configured.
+    # Adds one or more chat messages to the memory, handling overflow as configured.
     #
     # + key - The key associated with the memory
-    # + message - The message to store
+    # + message - The chat message or array of messages to store in memory
     # + return - nil on success, or an `ai:MemoryError` error if the operation fails 
-    public isolated function update(string key, ChatMessage message) returns MemoryError? {
-        final readonly &  MemoryChatMessage memoryChatMessage = check mapToMemoryChatMessage(message);
+    public isolated function update(string key, ChatMessage|ChatMessage[] message) returns MemoryError? {
+        if message is ChatMessage[] {
+            return self.batchUpdate(key, message);
+        }
+        final readonly & MemoryChatMessage memoryChatMessage = check mapToMemoryChatMessage(message);
         lock {
             if memoryChatMessage is ChatSystemMessage {
                 return self.store.put(key, memoryChatMessage);
             }
 
-            if check self.store.isFull(key) {
+            if check self.exceedsMemoryLimit(key, memoryChatMessage) {
                 final OverflowHandler overflowHandler = self.overflowHandler;
-
                 if overflowHandler is TrimOverflowHandlerConfiguration {
                     check self.store.removeChatInteractiveMessages(key, overflowHandler.trimCount);
-                } else {
-                    ChatMessage[] updatedMessages = check overflowHandler(check self.store.getChatInteractiveMessages(key));
-                    check self.store.removeChatInteractiveMessages(key);
-                    foreach ChatMessage updatedMessage in updatedMessages {
-                        check self.store.put(key, updatedMessage);
-                    }
+                    return self.store.put(key, memoryChatMessage);
                 }
+                ChatMessage[] updatedMessages = check overflowHandler(check self.store.getChatInteractiveMessages(key));
+                check self.store.removeChatInteractiveMessages(key);
+                return self.store.put(key, [...updatedMessages, memoryChatMessage]);
+            }
+            return self.store.put(key, memoryChatMessage);
+        }
+    }
+
+    private isolated function batchUpdate(string key, ChatMessage[] messages) returns MemoryError? {
+        final readonly & MemoryChatMessage[] memoryChatMessages = from ChatMessage msg in messages
+            select check mapToMemoryChatMessage(msg);
+        lock {
+            var [systemMessages, interactiveMessages] = partitionChatMessagesByType(memoryChatMessages);
+            ChatMessage[] allMessages = [];
+            if systemMessages.length() > 0 {
+                // Update only the latest system message, ignore others
+                allMessages = [systemMessages.pop()];
             }
 
-            return self.store.put(key, memoryChatMessage);
+            if check self.exceedsMemoryLimit(key, interactiveMessages) {
+                final OverflowHandler overflowHandler = self.overflowHandler;
+                ChatMessage[] overflowHandledMessages = overflowHandler is TrimOverflowHandlerConfiguration
+                    ? check self.getInteractiveMessagesAfterTrim(key, overflowHandler, interactiveMessages)
+                    : check self.getInteractiveMessagesAfterSummarization(key, overflowHandler, interactiveMessages);
+                allMessages.push(...overflowHandledMessages);
+            } else {
+                allMessages.push(...interactiveMessages);
+            }
+            
+            if allMessages.length() == 0 {
+                return;
+            }
+            return self.store.put(key, allMessages);
+        }
+    }
+
+    private isolated function exceedsMemoryLimit(string key, ChatMessage|ChatMessage[] message)
+        returns boolean|MemoryError {
+        lock {
+            int storeCapacity = self.store.getCapacity();
+            int incomingMessageLength = message is ChatMessage ? 1 : message.length();
+            // Early return to avoid a network-call/unnecessary store operation if incoming alone exceeds capacity
+            if incomingMessageLength > storeCapacity {
+                return true;
+            }
+            int currentLength = (check self.store.getChatInteractiveMessages(key)).length();
+            return currentLength + incomingMessageLength > storeCapacity;
+        }
+    }
+
+    private isolated function getInteractiveMessagesAfterTrim(string key, TrimOverflowHandlerConfiguration trimHandler,
+            MemoryChatInteractiveMessage[] incomingInteractiveMsgs) returns MemoryError|ChatMessage[] {
+        lock {
+            int incomingCount = incomingInteractiveMsgs.length();
+            ChatMessage[] existing = check self.store.getChatInteractiveMessages(key);
+            check self.store.removeChatInteractiveMessages(key);
+
+            int currentSize = existing.length();
+            int trimCount = trimHandler.trimCount;
+            int capacity = self.store.getCapacity();
+
+            // Count how many times trimming needs to occur during the simulation
+            int totalMessages = currentSize + incomingCount;
+            int trimCycles = totalMessages > capacity  ? ((totalMessages - capacity + trimCount - 1) / trimCount) : 0;
+            int totalRemovals = trimCycles * trimCount;
+
+            ChatMessage[] combined = [...existing, ...incomingInteractiveMsgs.clone()];
+            combined = totalRemovals > 0 ? combined.slice(totalRemovals) : combined;
+            return combined.'map(msg => check mapToMemoryChatMessage(msg)).clone();
+        }
+    }
+
+    private isolated function getInteractiveMessagesAfterSummarization(string key, OverflowHandlerFunction summarizationHandler,
+            MemoryChatInteractiveMessage[] incomingInteractiveMsgs) returns MemoryError|ChatMessage[] {
+        lock {
+            MemoryChatInteractiveMessage[] interactiveMsgs = incomingInteractiveMsgs.clone();
+            ChatInteractiveMessage[] currentMessages = check self.store.getChatInteractiveMessages(key);
+            int incoming = interactiveMsgs.length();
+            int maxSize = self.store.getCapacity();
+
+            int effectiveCount = incoming % maxSize == 0 ? maxSize : incoming % maxSize;
+            ChatInteractiveMessage[] tailMessages = interactiveMsgs.slice(incoming - effectiveCount);
+
+            ChatInteractiveMessage[] headMessages = interactiveMsgs.slice(0, incoming - effectiveCount);
+            ChatMessage[] processedHead = check summarizationHandler([...currentMessages, ...headMessages]);
+
+            check self.store.removeChatInteractiveMessages(key);
+            ChatMessage[] combined = [...processedHead, ...tailMessages];
+            return combined.'map(msg => check mapToMemoryChatMessage(msg)).clone();
         }
     }
 
@@ -143,6 +233,34 @@ public isolated class ShortTermMemory {
             return self.store.removeAll(key);
         }
     }
+
+    # Stores (or replaces) the pending approval for its session.
+    #
+    # + approval - The pending approval to persist
+    # + return - `()` on success, or an `ai:Error` if the operation fails
+    public isolated function putCheckpoint(PendingApproval approval) returns Error? =>
+        self.store.putCheckpoint(approval);
+
+    # Returns the pending approval for a session, if any.
+    #
+    # + sessionId - The session to look up
+    # + return - The pending approval, `()` if none is pending, or an `ai:Error` if the operation fails
+    public isolated function getCheckpoint(string sessionId) returns PendingApproval?|Error =>
+        self.store.getCheckpoint(sessionId);
+
+    # Removes the pending approval for a session, if any.
+    #
+    # + sessionId - The session to clear
+    # + return - `()` on success, or an `ai:Error` if the operation fails
+    public isolated function removeCheckpoint(string sessionId) returns Error? =>
+        self.store.removeCheckpoint(sessionId);
+
+    # Atomically fetches and removes the pending approval for a session, if any.
+    #
+    # + sessionId - The session to claim
+    # + return - The claimed pending approval, `()` if none was pending, or an `ai:Error` if the operation fails
+    public isolated function takeCheckpoint(string sessionId) returns PendingApproval?|Error =>
+        self.store.takeCheckpoint(sessionId);
 }
 
 isolated function handleOverflow(
@@ -192,7 +310,10 @@ isolated function callModelToHandleOverflow(MemoryChatMessage[] memorySlice, Mod
     ]);
 }
 
-isolated function toString(Prompt prompt) returns string {
+isolated function toString(Prompt|anydata prompt) returns string {
+    if prompt is anydata {
+        return prompt.toString();
+    }
     string[] & readonly strings = prompt.strings;
     anydata[] insertions = prompt.insertions;
 
@@ -201,4 +322,19 @@ isolated function toString(Prompt prompt) returns string {
         promptString += insertions[i].toJsonString() + strings[i + 1];
     }
     return promptString;
+}
+
+isolated function partitionChatMessagesByType(MemoryChatMessage[] memoryChatMessages)
+    returns [MemoryChatSystemMessage[], MemoryChatInteractiveMessage[]] {
+    MemoryChatSystemMessage[] systemMessages = [];
+    MemoryChatInteractiveMessage[] interactiveMessages = [];
+    from MemoryChatMessage msg in memoryChatMessages
+    do {
+        if msg is MemoryChatSystemMessage {
+            systemMessages.push(msg);
+        } else {
+            interactiveMessages.push(msg);
+        }
+    };
+    return [systemMessages, interactiveMessages];
 }
