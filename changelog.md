@@ -4,6 +4,9 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ## [Unreleased]
 
+### Fixed
+- [Fix path parameter values not being percent-encoded in `HttpServiceToolKit`](https://github.com/ballerina-platform/ballerina-library/issues/10120)
+
 
 ## [1.19.0] - 2026-12-21
 
