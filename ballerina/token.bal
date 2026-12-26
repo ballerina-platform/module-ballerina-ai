@@ -18,11 +18,11 @@ import ai.observe;
 import ballerina/cache;
 import ballerina/crypto;
 import ballerina/http;
+import ballerina/jballerina.java;
 import ballerina/jwt;
 import ballerina/lang.'string as strings;
 import ballerina/lang.regexp;
 import ballerina/log;
-import ballerina/random;
 import ballerina/time;
 import ballerina/url;
 
@@ -108,17 +108,7 @@ isolated function getFreshToken(Credential agentCredential, AgentIdAuthConfig ag
         string baseUrl) returns TokenAcquisitionError|Token {
     observe:InvokeAuthorizeEndpointSpan invokeAuthorizeEndpointSpan = 
                     observe:createInvokeAuthorizeEndpointSpan("WSO2");
-    Pkce? pkce = ();
-    if (agentIdConfig.isPkceEnabled) {
-        Pkce|error result = generatePkce();
-        if result is error {
-            log:printError("Failed to create pkce value", 'error = result, agentId = agentId, 
-                toolName = toolName);
-            return error TokenAcquisitionError("Failed to create pkce value", 
-                detail = {cause: result});
-        }
-        pkce = result;
-    }
+    Pkce? pkce = agentIdConfig.isPkceEnabled ? generatePkce() : ();
     string? clientId = agentIdConfig.clientId;
     if clientId is () {
         return error TokenAcquisitionError("Authorization is required to use this tool, " + 
@@ -307,10 +297,14 @@ isolated function getRequiredScope(string|string[]? scopes) returns string[] {
     }
 }
 
-isolated function generateVerifier(int length) returns string|error {
+isolated function generateVerifier(int length) returns string {
+    // The verifier is a secret, so it is drawn from `java.security.SecureRandom`.
+    // `nextInt(bound)` picks every character with equal probability.
+    handle secureRandom = newSecureRandom();
+    int charsetLength = PKCE_CODE_VERIFIER_CHARSET.length();
     string out = EMPTY_STRING;
     foreach int i in 0 ... length - 1 {
-        int idx = check random:createIntInRange(0, PKCE_CODE_VERIFIER_CHARSET.length());
+        int idx = secureRandomNextInt(secureRandom, charsetLength);
         out += PKCE_CODE_VERIFIER_CHARSET.substring(idx, idx + 1);
     }
     return out;
@@ -324,8 +318,8 @@ isolated function base64UrlEncode(byte[] data) returns string {
     return base;
 }
 
-isolated function generatePkce() returns Pkce|error {
-    string verifier = check generateVerifier(64);
+isolated function generatePkce() returns Pkce {
+    string verifier = generateVerifier(64);
     byte[] hash = crypto:hashSha256(verifier.toBytes());
     return {
         verifier: verifier,
@@ -383,3 +377,22 @@ isolated class TokenCache {
         }
     }
 }
+
+# Creates a `java.security.SecureRandom`, a cryptographically secure random number generator.
+#
+# + return - A handle to the new `SecureRandom`
+isolated function newSecureRandom() returns handle = @java:Constructor {
+    'class: "java.security.SecureRandom"
+} external;
+
+# Returns a cryptographically secure random number between 0 (inclusive) and `bound` (exclusive), with every value
+# equally likely.
+#
+# + secureRandom - A handle to a `SecureRandom`
+# + bound - The upper bound (exclusive); must be positive
+# + return - The random number
+isolated function secureRandomNextInt(handle secureRandom, int bound) returns int = @java:Method {
+    'class: "java.security.SecureRandom",
+    name: "nextInt",
+    paramTypes: ["int"]
+} external;
