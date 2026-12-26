@@ -451,7 +451,7 @@ isolated function pathParamInjectionDataProvider() returns [string, string][] =>
     ["alice?x=", "/users/alice%3Fx%3D/profile?verbose=false"],
     ["alice?verbose=true&admin=true", "/users/alice%3Fverbose%3Dtrue%26admin%3Dtrue/profile?verbose=false"],
     ["alice/settings", "/users/alice%2Fsettings/profile?verbose=false"],
-    ["../../admin/keys", "/users/..%2F..%2Fadmin%2Fkeys/profile?verbose=false"],
+    ["..admin", "/users/..admin/profile?verbose=false"],
     ["a b+c", "/users/a%20b%2Bc/profile?verbose=false"],
     ["a.b", "/users/a.b/profile?verbose=false"]
 ];
@@ -464,10 +464,33 @@ isolated function testPathParamArrayValuesArePercentEncoded() returns error? {
 
 @test:Config
 isolated function testPathParamDotSegmentsAreRejected() {
-    foreach string id in [".", ".."] {
+    foreach string id in [".", "..", "../../admin", "a/../b", "a/.", "..\\admin", "a\\..\\b"] {
         string|error path = getParamEncodedPath(getPathParamTool(), {"id": id});
         test:assertTrue(path is ToolInvalidInputError, string `expected an error for '${id}', found: ${path is string ? path : ""}`);
     }
+}
+
+@test:Config
+isolated function testPathParamEmptyValuesAreRejected() {
+    json[] emptyValues = ["", [], {}, [""]];
+    foreach json id in emptyValues {
+        string|error path = getParamEncodedPath(getPathParamTool("/users/{id}"), {"id": id});
+        test:assertTrue(path is ToolInvalidInputError, string `expected an error for '${id.toString()}', found: ${path is string ? path : ""}`);
+    }
+}
+
+@test:Config
+isolated function testPathParamReadOnlyArrayValuesArePercentEncoded() returns error? {
+    // Agent tool calls pass read-only arguments.
+    map<json> & readonly parameters = {"id": ["a/b", "c?d"]};
+    string path = check getParamEncodedPath(getPathParamTool("/users/{id}"), parameters);
+    test:assertEquals(path, "/users/a%2Fb,c%3Fd");
+}
+
+@test:Config
+isolated function testPathParamNestedObjectValuesAreRejected() {
+    string|error path = getParamEncodedPath(getPathParamTool("/users/{id}"), {"id": {"a": {"b": "c"}}});
+    test:assertTrue(path is UnsupportedSerializationError);
 }
 
 @test:Config
