@@ -6,6 +6,7 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ### Fixed
 - [Use a Secure Random Source for the PKCE Code Verifier](https://github.com/ballerina-platform/ballerina-library/issues/10118)
+- Fix object keys in query parameters not being percent-encoded in `HttpServiceToolKit`
 
 ## [1.19.0] - 2026-12-21
 

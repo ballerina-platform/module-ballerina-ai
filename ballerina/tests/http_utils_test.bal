@@ -185,6 +185,48 @@ isolated function testGetFormStyleRequestExplodeFalseWithPrimitiveArrayField() {
     test:assertEquals(getFormStyleRequest("p", r, false), "tags=a,b");
 }
 
+isolated function objectKeyEncodingData() returns [string, boolean, string][] => [
+    [FORM, true, "?k%3D1%26admin%3Dtrue%26z=v&a%23b=x&a%23b=y&c%2Fd=w"],
+    [FORM, false, "?k%3D1%26admin%3Dtrue%26z,v,a%23b=x,y,c%2Fd,w"],
+    [
+        DEEPOBJECT,
+        true,
+        "?filter[k%3D1%26admin%3Dtrue%26z]=v&filter[a%23b][][]=x&filter[a%23b][][]=y&filter[n%26m][c%2Fd]=w"
+    ]
+];
+
+@test:Config {
+    dataProvider: objectKeyEncodingData,
+    groups: ["http-utils", "getPathForQueryParam"]
+}
+isolated function testQueryObjectKeysArePercentEncoded(string style, boolean explode, string expected) returns error? {
+    // Agent tool calls pass read-only arguments.
+    map<json> & readonly filter = {"k=1&admin=true&z": "v", "a#b": ["x", "y"], "n&m": {"c/d": "w"}};
+    HttpTool tool = {
+        name: "search",
+        path: "",
+        method: GET,
+        description: "test HTTP GET tool with an object query parameter",
+        parameters: {
+            "filter": {
+                location: QUERY,
+                style: check style.ensureType(),
+                explode,
+                schema: {'type: OBJECT, properties: {}}
+            }
+        }
+    };
+    test:assertEquals(check getParamEncodedPath(tool, {"filter": filter}), expected);
+}
+
+@test:Config {
+    groups: ["http-utils", "getSerializedRecordArray"]
+}
+isolated function testDeepObjectRecordArrayKeysArePercentEncodedOnce() {
+    record {|record {}[] items\&x;|} value = {items\&x: [{"a&b": 1}]};
+    test:assertEquals(getDeepObjectStyleRequest("p", value), "p[items%26x][0][a%26b]=1");
+}
+
 isolated function serializedRecordArrayData() returns [string, record {}[], string, boolean, string][] => [
     // DEEPOBJECT — indexed parent keys
     [
