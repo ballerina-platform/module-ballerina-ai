@@ -33,7 +33,9 @@ type QueryParamEncoding record {
 # + return - Serialized record as a string
 isolated function getDeepObjectStyleRequest(string parent, record {} anyRecord) returns string {
     string[] recordArray = [];
-    foreach [string, anydata] [key, value] in anyRecord.entries() {
+    foreach [string, anydata] [fieldName, value] in anyRecord.entries() {
+        // Only the field name is encoded here, since `parent` is already serialized.
+        string key = getEncodedUri(fieldName);
         if value is PrimitiveType {
             recordArray.push(parent + "[" + key + "]" + "=" + getEncodedUri(value.toString()));
         } else if value is PrimitiveType[] {
@@ -62,7 +64,8 @@ isolated function getDeepObjectStyleRequest(string parent, record {} anyRecord) 
 isolated function getFormStyleRequest(string parent, record {} anyRecord, boolean explode = true) returns string {
     string[] recordArray = [];
     if explode {
-        foreach [string, anydata] [key, value] in anyRecord.entries() {
+        foreach [string, anydata] [fieldName, value] in anyRecord.entries() {
+            string key = getEncodedUri(fieldName);
             if value is PrimitiveType {
                 recordArray.push(key, "=", getEncodedUri(value.toString()));
             } else if value is PrimitiveType[] {
@@ -76,7 +79,8 @@ isolated function getFormStyleRequest(string parent, record {} anyRecord, boolea
             _ = recordArray.pop();
         }
     } else {
-        foreach [string, anydata] [key, value] in anyRecord.entries() {
+        foreach [string, anydata] [fieldName, value] in anyRecord.entries() {
+            string key = getEncodedUri(fieldName);
             if (value is PrimitiveType) {
                 recordArray.push(key, ",", getEncodedUri(value.toString()));
             } else if value is PrimitiveType[] {
@@ -202,7 +206,7 @@ isolated function getPathForQueryParam(map<anydata> queryParam, map<QueryParamEn
                     param.push(getFormStyleRequest(key, value, encodingData.explode));
                 }
             } else {
-                param.push(key, "=", value.toString());
+                param.push(key, "=", getEncodedUri(value.toString()));
             }
             param.push("&");
         }
