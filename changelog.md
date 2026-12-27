@@ -4,6 +4,10 @@ This file documents all significant changes made to the Ballerina AI package acr
 
 ## [Unreleased]
 
+### Fixed
+- [Fix path parameter values not being percent-encoded in `HttpServiceToolKit`](https://github.com/ballerina-platform/ballerina-library/issues/10120)
+  - **Breaking:** A path parameter value is now always sent as a single path segment. A value containing `/` is no longer split into several segments (for `/contents/{path}`, `src/main.bal` was received as `["src", "main.bal"]` and is now `["src/main.bal"]`), and a value that was already percent-encoded is encoded again (`a%2Fb` is sent as `a%252Fb`). An empty value, or a value with a `.` or `..` segment, now returns a `ToolInvalidInputError`.
+
 ## [1.16.1] - 2026-10-23
 
 ### Fixed
