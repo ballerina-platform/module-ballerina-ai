@@ -305,7 +305,17 @@ isolated function testGetPathForQueryParamElseBranch() {
     int[][] matrix = [[1, 2], [3, 4]];
     map<anydata> queryParam = {"matrix": matrix};
     string result = getPathForQueryParam(queryParam);
-    test:assertEquals(result, "?matrix=" + matrix.toString());
+    test:assertEquals(result, "?matrix=%5B%5B1%2C2%5D%2C%5B3%2C4%5D%5D");
+}
+
+@test:Config {
+    groups: ["http-utils", "getPathForQueryParam"]
+}
+isolated function testQueryObjectArrayValuesArePercentEncoded() {
+    // Agent tool calls pass read-only arguments.
+    map<json> & readonly queryParam = {"filter": [{"a": "x&admin=true#"}]};
+    test:assertEquals(getPathForQueryParam({"filter": queryParam["filter"]}),
+            "?filter=%5B%7B%22a%22%3A%22x%26admin%3Dtrue%23%22%7D%5D");
 }
 
 isolated function simpleStyleParamsPrimitiveData() returns [string, json, string][] => [

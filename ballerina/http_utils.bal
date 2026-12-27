@@ -206,7 +206,7 @@ isolated function getPathForQueryParam(map<anydata> queryParam, map<QueryParamEn
                     param.push(getFormStyleRequest(key, value, encodingData.explode));
                 }
             } else {
-                param.push(key, "=", value.toString());
+                param.push(key, "=", getEncodedUri(value.toString()));
             }
             param.push("&");
         }
